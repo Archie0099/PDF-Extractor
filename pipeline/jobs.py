@@ -441,6 +441,16 @@ class JobManager:
             job.status = "error"
             job.error = str(exc)
             self._broadcast(job, {"type": "error", "error": job.error})
+        finally:
+            # The TTL is an IDLE timer, but last_access is otherwise only set at
+            # creation/stream-start. A job that spent longer than JOB_TTL_SECONDS
+            # actually PROCESSING (e.g. a 1000-page OCR, or a slow online-OCR run)
+            # would otherwise be instantly evictable the moment it finishes — the
+            # next sweep (triggered by any other upload) could drop a result the
+            # user just received, 404-ing a page-image click or KG build. Start
+            # the idle clock at completion instead. Covers every terminal path
+            # (done / cancelled / error / corrupt-open early return).
+            job.last_access = time.monotonic()
 
     def cancel(self, job_id: str) -> None:
         job = self.get(job_id)

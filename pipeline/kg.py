@@ -38,6 +38,7 @@ Public API
 """
 
 import hashlib
+import http.client
 import json
 import re
 import time
@@ -216,6 +217,18 @@ def _post_json(url: str, body: dict, api_key: str, *, timeout: float) -> dict:
             raise RuntimeError(
                 "The Gemini request timed out after {}s.".format(timeout)
             ) from None
+        except (OSError, http.client.HTTPException) as err:
+            # The connection dropped mid-body: urlopen() returned headers but
+            # response.read() failed (e.g. ConnectionResetError — an OSError not
+            # wrapped in URLError — or http.client.IncompleteRead, which isn't
+            # even an OSError). This clause MUST sit after URLError/TimeoutError
+            # (both OSError subclasses). Mapping it to a single-line RuntimeError
+            # keeps the "_post_json only ever raises RuntimeError" contract that
+            # build_graph's per-page isolation and non-fatal embedding rely on.
+            raise RuntimeError(
+                "The Gemini connection dropped while reading the response ({}); "
+                "retry shortly.".format(err)
+            ) from None
     else:  # pragma: no cover - loop always breaks or raises
         raise GeminiHTTPError(
             str(_friendly_http_error(last_http_err)),
@@ -279,6 +292,14 @@ def _list_embedding_models(api_key, *, timeout=30) -> list:
     except TimeoutError:
         raise RuntimeError(
             "The Gemini request timed out after {}s.".format(timeout)
+        ) from None
+    except (OSError, http.client.HTTPException) as err:
+        # Connection dropped while reading the ListModels body (see _post_json).
+        # Keep it a single-line RuntimeError so _pick_embedding_model's
+        # `except RuntimeError` catches it and falls back to the default model.
+        raise RuntimeError(
+            "The Gemini connection dropped while reading the response ({}); "
+            "retry shortly.".format(err)
         ) from None
     try:
         payload = json.loads(raw.decode("utf-8", "replace"))
@@ -1006,5 +1027,19 @@ def build_graph(
             graph.set_vectors(vectors, model=resolved)
         except RuntimeError as exc:
             graph.embed_error = str(exc)
+            # If the DISCOVERED model 404'd (Google retired the id mid-process),
+            # drop its per-key cache entry so the NEXT build re-discovers a
+            # working model instead of pinning the dead one for the whole process
+            # lifetime. Only for discovery (no explicit embed_model) and only on a
+            # model-not-found 404 — a transient 429/quota must NOT evict a good id.
+            if (
+                isinstance(exc, GeminiHTTPError)
+                and exc.code == 404
+                and not embed_model
+            ):
+                key_hash = hashlib.sha256(
+                    _clean_key(api_key).encode("utf-8")
+                ).hexdigest()
+                _EMBED_MODEL_RESOLVED.pop(key_hash, None)
 
     return graph

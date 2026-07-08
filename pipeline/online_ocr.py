@@ -185,9 +185,17 @@ def _extract_text(payload: dict) -> str:
     SAFETY / MAX_TOKENS / RECITATION.
     """
     # Prompt blocked before any candidate was produced.
-    feedback = payload.get("promptFeedback") or {}
+    feedback = payload.get("promptFeedback") if isinstance(payload.get("promptFeedback"), dict) else {}
     block_reason = feedback.get("blockReason")
     candidates = payload.get("candidates") or []
+    if not isinstance(candidates, list):
+        # A non-list "candidates" (proxy corruption / future API change) would
+        # otherwise index/attribute-error below and escape the module's
+        # single-line-RuntimeError contract. Degrade to a clean message.
+        raise RuntimeError(
+            "Gemini returned an unexpected response shape (candidates was not a "
+            "list); retry shortly."
+        )
     if not candidates:
         if block_reason:
             raise RuntimeError(
@@ -200,10 +208,14 @@ def _extract_text(payload: dict) -> str:
             "empty; try again or switch models."
         )
 
-    candidate = candidates[0] or {}
+    candidate = candidates[0] if isinstance(candidates[0], dict) else {}
     finish_reason = candidate.get("finishReason")
-    content = candidate.get("content") or {}
-    parts = content.get("parts") or []
+    content = candidate.get("content")
+    if not isinstance(content, dict):
+        content = {}
+    parts = content.get("parts")
+    if not isinstance(parts, list):
+        parts = []
     # ``part.get("text", "")`` only defaults when the key is ABSENT; an explicit
     # ``{"text": null}`` would yield None and break the join. Coerce defensively.
     text = "".join(

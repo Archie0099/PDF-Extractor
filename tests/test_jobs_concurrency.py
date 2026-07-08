@@ -67,3 +67,46 @@ def test_all_fitz_open_calls_run_on_the_ocr_worker(client, record_fitz_threads):
     assert record_fitz_threads, "expected at least one fitz.open during the flow"
     offenders = [t for t in record_fitz_threads if not t.startswith("ocr-worker")]
     assert not offenders, f"fitz.open ran off the OCR worker thread: {offenders}"
+
+
+def test_run_refreshes_last_access_on_completion():
+    # The TTL is an IDLE timer. last_access is otherwise only set at
+    # creation/stream-start, so a job that spent longer than JOB_TTL_SECONDS
+    # actually PROCESSING would be instantly evictable the moment it finished.
+    # run() must refresh last_access on the terminal transition so the idle
+    # clock starts at completion, not at stream start.
+    import asyncio
+    from pipeline import jobs as jobsmod
+
+    mgr = jobsmod.JobManager()
+    job = mgr.create_job("t.pdf", _born_digital(), mode="fast", lang="en", preprocess=False)
+    job.last_access -= 10_000  # pretend the stream started long before processing finished
+    stale = job.last_access
+    asyncio.run(mgr.run(job))
+    assert job.status == "done"
+    assert job.last_access > stale                       # refreshed at completion
+    assert (time.monotonic() - job.last_access) < 60     # ~now, not the stale stream-start time
+
+
+def test_upload_handwriting_probe_runs_off_event_loop(client, monkeypatch):
+    # /api/upload must not run is_available() (which imports torch/transformers)
+    # on the event loop — it is offloaded to the OCR worker thread like
+    # /api/capabilities. Record the thread the probe runs on.
+    import pipeline.handwriting as hw
+
+    seen = {}
+
+    def spy_is_available():
+        seen["thread"] = threading.current_thread().name
+        return True
+
+    monkeypatch.setattr(hw, "is_available", spy_is_available)
+    r = client.post(
+        "/api/upload",
+        files={"file": ("t.pdf", _born_digital(), "application/pdf")},
+        data={"mode": "fast", "lang": "en", "preprocess": "false", "handwriting": "true"},
+    )
+    assert r.status_code == 200
+    assert seen.get("thread", "").startswith("ocr-worker"), (
+        "is_available ran on %r, not the OCR worker thread" % seen.get("thread")
+    )

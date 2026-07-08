@@ -148,3 +148,34 @@ def test_return_kept_indices_align_with_text():
     for original, c, k in zip(pages, cleaned, kept):
         orig_lines = original.split("\n")
         assert [orig_lines[i] for i in k] == c.split("\n")
+
+
+# --------- distinct bare-integer DATA vs sequential page numbers -------------
+def test_distinct_bare_integer_footer_is_preserved():
+    # Distinct per-page bare integers (measurements / IDs / amounts) sitting in a
+    # footer band must NOT be collapsed to one '#' key and stripped from every
+    # page. Only NEAR-SEQUENTIAL values (real page numbers) are collapsed.
+    pages = [
+        "REPORT\nSample A analyzed\n4521",
+        "REPORT\nSample B analyzed\n7830",
+        "REPORT\nSample C analyzed\n6014",
+        "REPORT\nSample D analyzed\n9902",
+    ]
+    out = strip_running_headers_footers(pages)
+    joined = "\n".join(out)
+    for v in ("4521", "7830", "6014", "9902"):
+        assert v in joined            # the distinct numeric data survived
+    assert "REPORT" not in joined     # the true running header is still stripped
+
+
+def test_sequential_bare_page_numbers_still_stripped():
+    # Regression guard: the value-aware gate must NOT stop genuine page-number
+    # stripping — bare 1,2,3,4 (no "Page" word) are near-sequential -> removed.
+    pages = [
+        "ACME\nBody one alpha\n1",
+        "ACME\nBody two bravo\n2",
+        "ACME\nBody three charlie\n3",
+        "ACME\nBody four delta\n4",
+    ]
+    out = strip_running_headers_footers(pages)
+    assert out == ["Body one alpha", "Body two bravo", "Body three charlie", "Body four delta"]

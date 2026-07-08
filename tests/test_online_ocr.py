@@ -67,3 +67,17 @@ def test_extract_text_blocked_raises_runtimeerror():
 def test_resolve_model_strips_prefix():
     assert online_ocr._resolve_model("models/gemini-2.5-flash") == "gemini-2.5-flash"
     assert online_ocr._resolve_model(None) == online_ocr.DEFAULT_MODEL
+
+
+@pytest.mark.parametrize("payload", [
+    {"candidates": "error"},                    # non-list (string)
+    {"candidates": {"0": {"content": {}}}},     # non-list (dict)
+    {"candidates": ["blocked"]},                # element is not a dict
+    {"candidates": [{"content": "notadict"}]},  # content is not a dict
+])
+def test_extract_text_malformed_candidates_raise_runtimeerror(payload):
+    # A malformed candidates shape (proxy corruption / future API change) must
+    # degrade to the module's single-line RuntimeError contract, not a raw
+    # AttributeError/KeyError that escapes it.
+    with pytest.raises(RuntimeError):
+        online_ocr._extract_text(payload)

@@ -71,3 +71,28 @@ def test_suggest_settings_max_pages_zero_returns_fallback_not_crash():
     assert isinstance(result, dict)
     assert result["ok"] is True
     assert result["decision"] == "inconclusive"
+
+
+def test_suggest_settings_detects_ocr_page_beyond_leading_window(monkeypatch):
+    # A born-digital doc with a scanned page BEYOND the old leading window
+    # (scan_cap = max_pages*4 = 8) used to be reported "no OCR required" because
+    # Pass 1 broke before reaching it. The cheap text-layer sweep now covers the
+    # whole doc, so the scanned appendix/signature page is detected.
+    from pipeline import analyze
+
+    doc = fitz.open()
+    for i in range(10):
+        p = doc.new_page()
+        if i != 9:  # page index 9 has NO text layer -> the scanned appendix
+            p.insert_text(
+                (72, 100),
+                "Plenty of real selectable text on page %d alpha bravo charlie 123." % i,
+                fontsize=13,
+            )
+    pdf = doc.tobytes(); doc.close()
+
+    # Stub the OCR scoring so Pass 2 doesn't load PaddleOCR — we only assert the
+    # needs_ocr classification, which is Pass 1's responsibility.
+    monkeypatch.setattr(analyze, "_ocr_one", lambda img, **k: ("txt", 0.9, 3, 30, "txt"))
+    res = analyze.suggest_settings(pdf, lang="en")
+    assert res["needs_ocr"] is True

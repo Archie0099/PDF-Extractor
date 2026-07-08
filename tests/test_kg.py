@@ -488,3 +488,88 @@ def test_graph_build_unknown_job_404(client):
     assert client.post("/api/graph/build", data={"job_id": "nope"}).status_code == 404
     assert client.post("/api/graph/query", data={"job_id": "nope", "query": "x"}).status_code == 404
     assert client.get("/api/graph/nope").status_code == 404
+
+
+# ---------------- read-phase network errors (contract + isolation) -----------
+class _ReadFailsResp:
+    """A urlopen() context manager whose body read() raises — a mid-body drop."""
+    def __init__(self, err):
+        self._err = err
+    def read(self):
+        raise self._err
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+
+
+def test_post_json_maps_read_phase_network_error_to_runtimeerror(monkeypatch):
+    # urlopen() succeeds (headers received) but response.read() raises mid-body.
+    # ConnectionResetError is an OSError NOT wrapped in URLError; IncompleteRead
+    # isn't even an OSError. Both used to escape _post_json as their raw type,
+    # breaking the "only RuntimeError escapes" contract that build_graph's
+    # per-page isolation relies on. They must now become a single-line RuntimeError.
+    import http.client
+    for err in (ConnectionResetError("connection reset"),
+                http.client.IncompleteRead(b"partial")):
+        monkeypatch.setattr(
+            urllib.request, "urlopen",
+            lambda req, timeout=None, _e=err: _ReadFailsResp(_e),
+        )
+        with pytest.raises(RuntimeError) as ei:
+            kg._post_json("https://x", {"a": 1}, "AIzaX", timeout=5)
+        assert "\n" not in str(ei.value)          # single-line
+        assert "AIzaX" not in str(ei.value)       # never echo the key
+
+
+def test_pick_embedding_model_falls_back_when_listmodels_connection_drops(monkeypatch):
+    # The same read-phase gap in _list_embedding_models must map to RuntimeError
+    # so _pick_embedding_model's `except RuntimeError` catches it and falls back
+    # to the default model instead of crashing the build.
+    kg._EMBED_MODEL_RESOLVED.clear()
+    monkeypatch.setattr(
+        urllib.request, "urlopen",
+        lambda req, timeout=None: _ReadFailsResp(ConnectionResetError("reset")),
+    )
+    assert kg._pick_embedding_model("AIzaX") == kg.DEFAULT_EMBED_MODEL
+    assert kg._EMBED_MODEL_RESOLVED == {}  # a fallback is NOT cached (retried next time)
+
+
+# ------------- embed-model cache eviction on a model-retirement 404 ----------
+def test_build_graph_evicts_embed_model_cache_on_model_404(monkeypatch):
+    # A DISCOVERED embedding model that later 404s (Google retired the id
+    # mid-process) must be dropped from the per-key cache so the NEXT build
+    # re-discovers a working model rather than pinning the dead id forever.
+    kg._EMBED_MODEL_RESOLVED.clear()
+    monkeypatch.setattr(kg, "_list_embedding_models", lambda *a, **k: ["gemini-embedding-001"])
+    monkeypatch.setattr(
+        kg, "extract_triples",
+        lambda text, **k: {"entities": [{"name": "A", "type": "OTHER"}], "triples": []},
+    )
+
+    def boom_404(texts, **k):
+        raise kg.GeminiHTTPError("embedding model not found", code=404)
+
+    monkeypatch.setattr(kg, "embed_texts", boom_404)
+    g = kg.build_graph([(1, "text")], api_key="AIzaX")
+    assert not g.has_vectors and g.embed_error       # degraded to lexical-only
+    assert kg._EMBED_MODEL_RESOLVED == {}             # stale model evicted
+
+
+def test_build_graph_keeps_embed_model_cache_on_transient_error(monkeypatch):
+    # A transient 429/quota failure must NOT evict a good discovered model.
+    kg._EMBED_MODEL_RESOLVED.clear()
+    monkeypatch.setattr(kg, "_list_embedding_models", lambda *a, **k: ["gemini-embedding-001"])
+    monkeypatch.setattr(
+        kg, "extract_triples",
+        lambda text, **k: {"entities": [{"name": "A", "type": "OTHER"}], "triples": []},
+    )
+
+    def boom_429(texts, **k):
+        raise kg.GeminiHTTPError("rate limited", code=429)
+
+    monkeypatch.setattr(kg, "embed_texts", boom_429)
+    g = kg.build_graph([(1, "text")], api_key="AIzaX")
+    assert not g.has_vectors and g.embed_error
+    assert kg._EMBED_MODEL_RESOLVED  # good model still cached
+    kg._EMBED_MODEL_RESOLVED.clear()  # don't leak state to other tests

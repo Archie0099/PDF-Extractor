@@ -15,7 +15,7 @@ import asyncio
 from pathlib import Path
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from pipeline.jobs import manager
@@ -31,6 +31,31 @@ app = FastAPI(title="Local PDF Text Extractor")
 
 # Serve static assets (CSS/JS) locally — no external CDN/network dependency.
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+# Reject oversized request bodies early — before FastAPI buffers/spools the
+# upload — so a huge (or many concurrent) POST can't exhaust memory. Generous
+# enough to never affect normal local use (the primary, trusted single-user
+# case); it mainly caps the DoS surface of the public demo Space, where body
+# size is attacker-controlled. Checked by Content-Length, so an honest client
+# (browser / curl) is rejected before the body is read.
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB
+
+
+@app.middleware("http")
+async def _limit_request_body(request, call_next):
+    cl = request.headers.get("content-length")
+    if cl:
+        try:
+            oversized = int(cl) > MAX_UPLOAD_BYTES
+        except ValueError:
+            oversized = False
+        if oversized:
+            return JSONResponse(
+                {"detail": "Request body exceeds the {} MB limit.".format(
+                    MAX_UPLOAD_BYTES // (1024 * 1024))},
+                status_code=413,
+            )
+    return await call_next(request)
 
 # Hold strong references to fire-and-forget background tasks: asyncio keeps only
 # a weak reference to a Task, so a bare create_task() result can in principle be
@@ -157,8 +182,15 @@ async def upload(
         )
 
     if handw:
+        # is_available() imports torch/transformers on first call (multi-second
+        # on the CPU build). Offload it to the OCR worker thread — like
+        # capabilities() does — so it never stalls the event loop (which would
+        # freeze other requests' SSE progress). create_job below already awaits
+        # the same executor, so this adds no serialization the upload didn't have.
+        from pipeline.jobs import _EXECUTOR
         from pipeline.handwriting import is_available
-        if not is_available():
+        loop = asyncio.get_running_loop()
+        if not await loop.run_in_executor(_EXECUTOR, is_available):
             raise HTTPException(
                 status_code=400,
                 detail=(

@@ -151,18 +151,22 @@ def suggest_settings(pdf_bytes: bytes, *, lang: str = "en",
             return _fallback("PDF has no pages; using defaults.", lang)
 
         # --- Pass 1: classify pages cheaply (text-layer vs needs-OCR). -------
-        # Cap the scan to a small leading window so a 500-page born-digital PDF
-        # (which never accumulates OCR pages) isn't fully scanned — the first
-        # few pages define the document's type for "recommend settings".
+        # Stop as soon as we have enough OCR-eligible pages to SAMPLE for Pass 2.
+        # We deliberately do NOT stop on a leading-window cap: has_text_layer()
+        # is a cheap get_text char-count (no rendering, no OCR), so scanning the
+        # whole doc to confirm it's born-digital is fast — and it avoids the
+        # false "no OCR required" verdict for a typed report with a scanned
+        # appendix / signature page (an OCR page beyond a leading window). A
+        # scanned or mixed doc still short-circuits fast once max_pages OCR pages
+        # are found; only a pure born-digital doc is fully (cheaply) swept.
         text_pages, ocr_page_indices = 0, []
-        scan_cap = max_pages * 4
         for i in range(total):
             page = doc.load_page(i)
             if has_text_layer(page):
                 text_pages += 1
             else:
                 ocr_page_indices.append(i)
-            if len(ocr_page_indices) >= max_pages or i >= min(total - 1, scan_cap):
+            if len(ocr_page_indices) >= max_pages:
                 break
 
         # --- Born-digital short-circuit: no OCR needed. ----------------------

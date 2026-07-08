@@ -786,6 +786,10 @@
       toolbar.hidden = true;
     }
     refreshExportState();
+    // Removing a card changes the total match set. Re-run the active search so
+    // the "N matches" chip doesn't stay stale (over-counted) — same as the
+    // applyPage and edit-save paths already do.
+    if (jobs.size > 0 && searchInput.value.trim()) runSearch();
   }
 
   function setFileStatus(job, status, label) {

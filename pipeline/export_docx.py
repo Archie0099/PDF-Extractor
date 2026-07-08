@@ -10,11 +10,14 @@ import math
 import re
 
 # Characters that are illegal in XML 1.0 (and so rejected by python-docx/lxml
-# with "All strings must be XML compatible"). We keep the only valid C0 controls
-# (tab, newline, carriage return) and strip the rest. A form-feed (U+000C) is the
-# common offender: PDF text layers emit it as a page/section separator, so it
-# reaches Word export organically and would otherwise 500 the whole export.
-_XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+# with "All strings must be XML compatible", or by the final UTF-8 save with
+# "surrogates not allowed"). We keep the only valid C0 controls (tab, newline,
+# carriage return) and strip the rest. A form-feed (U+000C) is the common
+# offender: PDF text layers emit it as a page/section separator. Lone surrogates
+# (U+D800-U+DFFF) and the non-characters U+FFFE/U+FFFF are the others — PyMuPDF
+# can emit U+FFFE from a broken/byte-swapped ToUnicode CMap, so it reaches Word
+# export organically and would otherwise abort the ENTIRE multi-document export.
+_XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
 
 
 def _xml_safe(value) -> str:

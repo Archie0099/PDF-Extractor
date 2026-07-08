@@ -98,3 +98,32 @@ def test_upload_rejects_online_without_key(client):
                     data={"online": "true", "online_key": ""})
     assert r.status_code == 400
     assert "key" in r.json()["detail"].lower()
+
+
+def test_oversized_request_body_rejected_413(client, monkeypatch):
+    # A request whose Content-Length exceeds the cap is rejected early (413),
+    # before the body is buffered. Shrink the cap so a tiny body trips it.
+    import app as appmod
+
+    monkeypatch.setattr(appmod, "MAX_UPLOAD_BYTES", 10)
+    r = client.post(
+        "/api/upload",
+        files={"file": ("t.pdf", b"x" * 5000, "application/pdf")},
+        data={"mode": "fast", "lang": "en", "preprocess": "false"},
+    )
+    assert r.status_code == 413
+    assert "limit" in r.json()["detail"].lower()
+
+
+def test_normal_upload_not_blocked_by_body_limit(client):
+    # Sanity: a normal small upload passes the body-size middleware (no false 413).
+    doc = fitz.open()
+    p = doc.new_page()
+    p.insert_text((72, 100), "Some real text-layer content here alpha bravo 123.", fontsize=14)
+    pdf = doc.tobytes(); doc.close()
+    r = client.post(
+        "/api/upload",
+        files={"file": ("t.pdf", pdf, "application/pdf")},
+        data={"mode": "fast", "lang": "en", "preprocess": "false"},
+    )
+    assert r.status_code == 200
