@@ -1,4 +1,4 @@
-"""Tests for pipeline.postprocess — the header/footer stripper DELETES text,
+"""Tests for pipeline.postprocess - the header/footer stripper DELETES text,
 so its safety contract is critical.
 
 Two data-safety properties this guards:
@@ -170,7 +170,7 @@ def test_distinct_bare_integer_footer_is_preserved():
 
 def test_sequential_bare_page_numbers_still_stripped():
     # Regression guard: the value-aware gate must NOT stop genuine page-number
-    # stripping — bare 1,2,3,4 (no "Page" word) are near-sequential -> removed.
+    # stripping - bare 1,2,3,4 (no "Page" word) are near-sequential -> removed.
     pages = [
         "ACME\nBody one alpha\n1",
         "ACME\nBody two bravo\n2",

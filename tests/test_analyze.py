@@ -18,7 +18,7 @@ def test_agree_rewards_corroboration_not_unique_tokens():
     # signal differs. 'a' and 'b' corroborate each other; 'c' has unique tokens
     # nobody else confirms. With the fixed metric 'c' must score strictly lower.
     # (Under the OLD inert metric, agree reduced to |toks|/|union| = 0.5 for all
-    # three, so 'c' would TIE 'a'/'b' — this test fails on the old code.)
+    # three, so 'c' would TIE 'a'/'b' - this test fails on the old code.)
     raw = {
         "a": {"mean_conf": 0.9, "n_conf": 2, "mass": 10, "conf_text": "alpha bravo"},
         "b": {"mean_conf": 0.9, "n_conf": 2, "mass": 10, "conf_text": "alpha bravo"},
@@ -91,7 +91,7 @@ def test_suggest_settings_detects_ocr_page_beyond_leading_window(monkeypatch):
             )
     pdf = doc.tobytes(); doc.close()
 
-    # Stub the OCR scoring so Pass 2 doesn't load PaddleOCR — we only assert the
+    # Stub the OCR scoring so Pass 2 doesn't load PaddleOCR - we only assert the
     # needs_ocr classification, which is Pass 1's responsibility.
     monkeypatch.setattr(analyze, "_ocr_one", lambda img, **k: ("txt", 0.9, 3, 30, "txt"))
     res = analyze.suggest_settings(pdf, lang="en")

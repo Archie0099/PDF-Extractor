@@ -116,7 +116,7 @@ def test_xml_safe_strips_surrogates_and_noncharacters():
 
 def test_surrogate_and_noncharacters_do_not_abort_multidoc_export():
     # A lone surrogate used to raise UnicodeEncodeError at save and U+FFFE/U+FFFF
-    # an lxml ValueError (PyMuPDF can emit U+FFFE from a broken CMap) — either
+    # an lxml ValueError (PyMuPDF can emit U+FFFE from a broken CMap) - either
     # aborted the WHOLE multi-document export, dropping well-formed docs too.
     bad = "stray" + chr(0xD800) + "and" + chr(0xFFFE) + chr(0xFFFF) + "end"
     docs = [

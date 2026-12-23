@@ -1,7 +1,7 @@
 """Tests for pipeline.handwriting engine load/error semantics.
 
 Regression: a TRANSIENT model-load failure (network drop / partial HF download)
-must NOT permanently poison the engine — the next request should retry. Only a
+must NOT permanently poison the engine - the next request should retry. Only a
 deterministic missing-deps failure should be cached. Also: a malformed detection
 box must be skipped, not crash the whole page.
 """

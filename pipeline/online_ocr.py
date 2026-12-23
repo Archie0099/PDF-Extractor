@@ -4,7 +4,7 @@ This is an OPT-IN, accuracy-first fallback for pages the local engines
 (PaddleOCR / TrOCR) read poorly. It sends a rendered PAGE IMAGE to Google's
 Gemini API and returns a verbatim transcription.
 
-PRIVACY: enabling this uploads page images to Google's servers — the bytes
+PRIVACY: enabling this uploads page images to Google's servers - the bytes
 leave this machine. It is OFF by default and only runs when the caller passes
 a Gemini API key. Do not enable it for confidential documents you cannot send
 to a third party.
@@ -42,7 +42,7 @@ _API_KEY_HEADER = "x-goog-api-key"
 
 # Strong handwriting-capable models, FREE-TIER-FRIENDLY first. As of 2026 the
 # Pro models are NOT available on the API free tier (free-tier limit 0), so the
-# default auto-pick must be a Flash model — Flash is already excellent at
+# default auto-pick must be a Flash model - Flash is already excellent at
 # handwriting (benchmarked ~95% char-acc on a real cursive page). Users with
 # paid billing can still select a Pro model from the dropdown.
 SUPPORTED_MODELS = (
@@ -56,7 +56,7 @@ SUPPORTED_MODELS = (
 DEFAULT_MODEL = SUPPORTED_MODELS[0]
 
 # Verbatim-transcription instruction. The online path runs for ANY page that
-# needs OCR (handwritten OR printed), so this must NOT exclude printed text —
+# needs OCR (handwritten OR printed), so this must NOT exclude printed text -
 # it covers both. Still ignores pre-printed page furniture (Date/Page stamps,
 # margin rules) which would otherwise leak into the output.
 DEFAULT_PROMPT = (
@@ -73,7 +73,7 @@ _MAX_INLINE_B64_BYTES = 20 * 1024 * 1024
 
 # Cap the longest image side sent to Gemini. Gemini internally tiles images
 # (~768 px tiles), so a huge 300-DPI render only inflates the upload with no
-# accuracy gain — and a multi-MB PNG over a slow connection causes "write
+# accuracy gain - and a multi-MB PNG over a slow connection causes "write
 # operation timed out" errors. Downscaling + JPEG keeps requests small and fast.
 _MAX_IMAGE_SIDE = 2048
 _JPEG_QUALITY = 90
@@ -82,7 +82,7 @@ _JPEG_QUALITY = 90
 def is_configured(api_key) -> bool:
     """True if a usable (non-empty) Gemini API key has been supplied.
 
-    Does NOT validate the key against the network — it only checks presence,
+    Does NOT validate the key against the network - it only checks presence,
     so calling it is free and side-effect-free.
     """
     return bool(api_key and str(api_key).strip())
@@ -93,7 +93,7 @@ def _clean_key(api_key) -> str:
 
     A key with an interior newline (pasted wrapped across two lines) or a
     non-ASCII/control character would otherwise make http.client raise a raw
-    ValueError — whose message INCLUDES the full key value — or a
+    ValueError - whose message INCLUDES the full key value - or a
     UnicodeEncodeError, neither of which subclasses HTTPError/URLError, so they
     escape the documented "only ever raise a single-line RuntimeError" contract
     and (for the ValueError case) echo the key into the per-page error text that
@@ -148,7 +148,7 @@ def _encode_image_b64(img_bgr: np.ndarray):
             "Online OCR could not encode the page image (cv2.imencode failed). "
             "Check that the image is a valid HxWx3 uint8 array."
         )
-    # Standard base64 of the raw JPEG file bytes — NOT a data: URI.
+    # Standard base64 of the raw JPEG file bytes - NOT a data: URI.
     return base64.standard_b64encode(buf.tobytes()).decode("ascii"), "image/jpeg"
 
 
@@ -180,7 +180,7 @@ def _extract_text(payload: dict) -> str:
 
     Concatenates the ``text`` of every part in ``candidates[0].content.parts``
     (text output can be split across parts). Raises an actionable RuntimeError
-    when the response carries no usable text — e.g. a prompt-level block
+    when the response carries no usable text - e.g. a prompt-level block
     (``promptFeedback.blockReason``) or a non-STOP ``finishReason`` such as
     SAFETY / MAX_TOKENS / RECITATION.
     """

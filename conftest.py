@@ -6,7 +6,7 @@ Run from the project root with the venv interpreter:
 
 Pure-function tests (postprocess / preprocess / online_ocr / analyze / export)
 are fast and need no model load. The API tests build a FastAPI ``TestClient``
-once per session — that triggers the PaddleOCR warmup (cached weights), so the
+once per session - that triggers the PaddleOCR warmup (cached weights), so the
 first API test is slow.
 """
 

@@ -1,12 +1,12 @@
-"""Desktop launcher — run the local PDF Extractor as a one-click app.
+"""Desktop launcher - run the local PDF Extractor as a one-click app.
 
 Double-click **Start PDF Extractor.bat** (or run
 ``.venv\\Scripts\\python.exe desktop.py`` from this folder). It starts the local
 server in the background and opens the app in a new **Chrome browser window**
-(your normal browser — full address bar, zoom, bookmarks). The small launcher
+(your normal browser - full address bar, zoom, bookmarks). The small launcher
 window keeps the server running; close it (or press Ctrl+C) to stop the app.
 
-Everything still runs locally — the browser is just pointed at the same server
+Everything still runs locally - the browser is just pointed at the same server
 you get at http://localhost:8000. No extra Python dependency is needed (only the
 core requirements + a browser, which you already have).
 """
@@ -30,7 +30,7 @@ _server_failed = threading.Event()
 
 
 def _free_port(preferred: int = 8000) -> int:
-    """Return an open localhost port — preferred if free, else an ephemeral one."""
+    """Return an open localhost port - preferred if free, else an ephemeral one."""
     for candidate in (preferred, 0):
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -64,7 +64,7 @@ def _wait_until_up(url: str, timeout: float = 180.0) -> bool:
     deadline = time.time() + timeout
     while time.time() < deadline:
         if _server_failed.is_set():
-            return False  # the server thread already died — don't wait the full timeout
+            return False  # the server thread already died - don't wait the full timeout
         try:
             urllib.request.urlopen(url, timeout=1)
             return True

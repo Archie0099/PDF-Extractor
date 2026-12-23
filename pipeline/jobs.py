@@ -75,7 +75,7 @@ class Job:
     binarize: bool
     handwriting: bool
     online: bool
-    online_key: str  # NOT serialized in to_dict() — never leaked to the API
+    online_key: str  # NOT serialized in to_dict() - never leaked to the API
     online_model: str
     force_ocr: bool
     remove_headers: bool
@@ -87,7 +87,7 @@ class Job:
 
     # Optional knowledge graph (opt-in, online). Built on demand from this job's
     # extracted pages and attached here, so it is reclaimed with the job by the
-    # TTL/LRU eviction below and — because to_dict() is an explicit allow-list —
+    # TTL/LRU eviction below and - because to_dict() is an explicit allow-list -
     # is NEVER serialized to the client or broadcast over SSE (same protection
     # the API key gets). Held loosely as ``object`` to keep jobs.py free of the
     # kg / numpy import at module load.
@@ -96,7 +96,7 @@ class Job:
     kg_error: Optional[str] = field(default=None, repr=False)
 
     # Internals (not serialized). One asyncio.Queue per live SSE subscriber so
-    # progress is broadcast (fan-out), not consumed once — reconnects are safe.
+    # progress is broadcast (fan-out), not consumed once - reconnects are safe.
     subscribers: list = field(default_factory=list, repr=False)
     cancel_event: "threading.Event" = field(default_factory=threading.Event, repr=False)
     # Eviction bookkeeping (monotonic clock; immune to wall-clock changes).
@@ -158,11 +158,11 @@ class JobManager:
         2. Cap: if more than MAX_JOBS evictable jobs remain, drop the
            least-recently-accessed ones until at most MAX_JOBS are left.
         Non-evictable (active/subscribed) jobs are never removed and do not
-        count against the cap as targets — they're simply left in place.
+        count against the cap as targets - they're simply left in place.
         """
         self._last_sweep = now
 
-        # Pass 1 — TTL on evictable jobs.
+        # Pass 1 - TTL on evictable jobs.
         if JOB_TTL_SECONDS > 0:
             expired = [
                 jid
@@ -173,7 +173,7 @@ class JobManager:
             for jid in expired:
                 del self._jobs[jid]
 
-        # Pass 2 — count cap on remaining evictable jobs (LRU by last_access).
+        # Pass 2 - count cap on remaining evictable jobs (LRU by last_access).
         if MAX_JOBS >= 0:
             evictable = [
                 (job.last_access, jid)
@@ -212,7 +212,7 @@ class JobManager:
         usable_bytes = pdf_bytes
         try:
             doc = fitz.open(stream=usable_bytes, filetype="pdf")
-        except Exception as exc:  # corrupt / not a PDF — try to repair once
+        except Exception as exc:  # corrupt / not a PDF - try to repair once
             repaired = _try_repair(pdf_bytes)
             if repaired is None:
                 raise ValueError(f"corrupt: {exc}") from exc
@@ -300,7 +300,7 @@ class JobManager:
         try:
             # Open one document for the lifetime of the run. Do it ON the single
             # OCR worker thread (not the event loop) so that every fitz call in
-            # the app — open, load_page, get_pixmap, close — happens on that one
+            # the app - open, load_page, get_pixmap, close - happens on that one
             # thread. PyMuPDF/MuPDF is not thread-safe even across separate
             # Document objects, and concurrent multi-file uploads would otherwise
             # let this run() open a doc on the event loop while another job
@@ -445,7 +445,7 @@ class JobManager:
             # The TTL is an IDLE timer, but last_access is otherwise only set at
             # creation/stream-start. A job that spent longer than JOB_TTL_SECONDS
             # actually PROCESSING (e.g. a 1000-page OCR, or a slow online-OCR run)
-            # would otherwise be instantly evictable the moment it finishes — the
+            # would otherwise be instantly evictable the moment it finishes - the
             # next sweep (triggered by any other upload) could drop a result the
             # user just received, 404-ing a page-image click or KG build. Start
             # the idle clock at completion instead. Covers every terminal path
@@ -462,9 +462,9 @@ class JobManager:
 
         Removes the job from ``_jobs`` immediately (so it's no longer findable)
         and sets its cancel flag. The PDF bytes are reclaimed once any in-flight
-        page finishes — cancellation is cooperative and checked between pages, so
+        page finishes - cancellation is cooperative and checked between pages, so
         a long page already running (e.g. a 120 s online-OCR call) keeps the
-        bytes alive until it returns. Idempotent — returns False if unknown.
+        bytes alive until it returns. Idempotent - returns False if unknown.
         """
         with self._lock:
             job = self._jobs.pop(job_id, None)

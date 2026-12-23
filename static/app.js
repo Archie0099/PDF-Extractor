@@ -1,7 +1,7 @@
 "use strict";
 
 /* ============================================================
-   Local PDF Extractor — frontend logic (dependency-free)
+   Local PDF Extractor - frontend logic (dependency-free)
    ============================================================ */
 
 (function () {
@@ -433,7 +433,7 @@
   // ---------- SSE stream ----------
   function openStream(job) {
     // Never (re)open a stream for a job the user removed or that's gone from
-    // state — a pollOnce reopen could otherwise leak an untracked EventSource.
+    // state - a pollOnce reopen could otherwise leak an untracked EventSource.
     if (job.removed || !jobs.has(job.jobId)) return;
     if (job.es) {
       job.es.close();
@@ -516,7 +516,7 @@
       else if (data.status === "error") failJob(job, data.error ? humanizeError(data.error) : "Processing failed.");
       else if (data.status === "cancelled") setFileStatus(job, "cancelled", "Cancelled");
       else {
-        // still processing — reopen the stream
+        // still processing - reopen the stream
         openStream(job);
       }
       refreshExportState();
@@ -581,7 +581,7 @@
       : (page.text || "");
     // Preserve a user's manual edits even if the server re-broadcasts this page
     // (e.g. the header/footer cleanup pass at the end of a job). Also don't
-    // clobber text while the editor is OPEN (unsaved) — the textarea holds the
+    // clobber text while the editor is OPEN (unsaved) - the textarea holds the
     // user's in-progress value.
     if (!entry.edited && !entry.editing) entry.text = text;
 
@@ -787,7 +787,7 @@
     }
     refreshExportState();
     // Removing a card changes the total match set. Re-run the active search so
-    // the "N matches" chip doesn't stay stale (over-counted) — same as the
+    // the "N matches" chip doesn't stay stale (over-counted) - same as the
     // applyPage and edit-save paths already do.
     if (jobs.size > 0 && searchInput.value.trim()) runSearch();
   }
@@ -1320,7 +1320,7 @@
       head.appendChild(kgPageTag(a.pages));
       card.appendChild(head);
 
-      // Supporting facts (the entity's own triples) — the explainable evidence.
+      // Supporting facts (the entity's own triples) - the explainable evidence.
       const facts = (a.facts && a.facts.length) ? a.facts : a.path;
       if (facts && facts.length) {
         const fwrap = document.createElement("div");

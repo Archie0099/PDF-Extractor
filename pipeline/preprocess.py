@@ -75,7 +75,7 @@ def _sauvola_binarize(gray: np.ndarray) -> np.ndarray:
 
     Sauvola adapts the threshold per-pixel using the local mean and standard
     deviation, which handles uneven lighting and faint text far better than a
-    single global or simple adaptive-Gaussian threshold — the usual choice for
+    single global or simple adaptive-Gaussian threshold - the usual choice for
     document OCR. Falls back to adaptive-Gaussian if scikit-image is missing.
     """
     try:
@@ -133,22 +133,22 @@ def preprocess_image(
     else:
         raise ValueError("preprocess_image expects a BGR(A) or grayscale image")
 
-    # 2. Deskew — estimate the angle once so we can both correct it and decide
+    # 2. Deskew - estimate the angle once so we can both correct it and decide
     #    whether sharpening is safe below.
     skew = estimate_skew_angle(gray)
     if abs(skew) >= 0.1:
         gray = _rotate(gray, skew)
 
-    # 3. CLAHE — local contrast equalization. Mild clip so clean renders are
+    # 3. CLAHE - local contrast equalization. Mild clip so clean renders are
     #    barely touched while faint/grey scans get a real lift.
     clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
     gray = clahe.apply(gray)
 
-    # 4. Denoise (only in max mode — it is the slow step).
+    # 4. Denoise (only in max mode - it is the slow step).
     if mode == "max":
         gray = cv2.fastNlMeansDenoising(gray, h=10)
 
-    # 4b. Unsharp-mask sharpening to crisp thin strokes — improves glyph
+    # 4b. Unsharp-mask sharpening to crisp thin strokes - improves glyph
     #     separation (e.g. capital "I" vs lowercase "l") on soft scans, which
     #     measurably helped a real ID-card scan. ONLY when the page is near-flat:
     #     on a heavily-skewed page, deskew's rotation leaves interpolation blur

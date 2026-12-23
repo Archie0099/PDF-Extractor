@@ -78,7 +78,7 @@ class OCREngine:
 
         Used by the handwriting pipeline, which detects lines with PaddleOCR but
         recognizes them with a handwriting model. We reuse the normal OCR call
-        and keep only its boxes — PaddleOCR 2.7.3's detection-only (``rec=False``)
+        and keep only its boxes - PaddleOCR 2.7.3's detection-only (``rec=False``)
         path has a numpy truth-value bug, so we avoid it.
         """
         lines = self.ocr_lines(img_bgr, lang=lang, use_angle_cls=False)

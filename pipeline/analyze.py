@@ -5,7 +5,7 @@ configs, scores each by a COMPOSITE signal (mean confidence AND confident-line
 coverage AND text mass AND cross-config agreement), and recommends settings.
 
 Why not 'pick highest mean confidence': confidence-based auto-select was
-benchmarked and rejected — binarize can score HIGHER mean confidence on garbage
+benchmarked and rejected - binarize can score HIGHER mean confidence on garbage
 while silently dropping faint text. The composite + coverage + a margin-handicap
 toward the validated grayscale default guard against that.
 
@@ -51,7 +51,7 @@ def _tokens(text: str) -> set:
 
 def _config_grid(lang: str) -> list:
     """The SMALL grid we sweep. All are already-supported, already-benchmarked
-    knobs — no new pipeline behavior, no upscaling, no fused ensemble.
+    knobs - no new pipeline behavior, no upscaling, no fused ensemble.
 
     Order matters only for tie-stability; 'baseline' marks the validated default.
     """
@@ -100,7 +100,7 @@ def _score_page(results: dict) -> dict:
 
     # cross-config agreement: the fraction of THIS config's confident tokens
     # that are corroborated by at least one OTHER config. (Comparing against the
-    # union of ALL configs — including this one — is mathematically inert: it
+    # union of ALL configs - including this one - is mathematically inert: it
     # reduces to |toks[n]| / |union|, which actually REWARDS a config that
     # hallucinates many unique tokens. We want the opposite: down-weight a config
     # whose confident output nobody else agrees with.)
@@ -154,7 +154,7 @@ def suggest_settings(pdf_bytes: bytes, *, lang: str = "en",
         # Stop as soon as we have enough OCR-eligible pages to SAMPLE for Pass 2.
         # We deliberately do NOT stop on a leading-window cap: has_text_layer()
         # is a cheap get_text char-count (no rendering, no OCR), so scanning the
-        # whole doc to confirm it's born-digital is fast — and it avoids the
+        # whole doc to confirm it's born-digital is fast - and it avoids the
         # false "no OCR required" verdict for a typed report with a scanned
         # appendix / signature page (an OCR page beyond a leading window). A
         # scanned or mixed doc still short-circuits fast once max_pages OCR pages

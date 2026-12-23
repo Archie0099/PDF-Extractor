@@ -1,4 +1,4 @@
-"""PDF text extraction app — FastAPI backend.
+"""PDF text extraction app - FastAPI backend.
 
 Run locally with:
     uvicorn app:app --reload
@@ -29,11 +29,11 @@ INDEX_HTML = STATIC_DIR / "index.html"
 
 app = FastAPI(title="Local PDF Text Extractor")
 
-# Serve static assets (CSS/JS) locally — no external CDN/network dependency.
+# Serve static assets (CSS/JS) locally - no external CDN/network dependency.
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
-# Reject oversized request bodies early — before FastAPI buffers/spools the
-# upload — so a huge (or many concurrent) POST can't exhaust memory. Generous
+# Reject oversized request bodies early - before FastAPI buffers/spools the
+# upload - so a huge (or many concurrent) POST can't exhaust memory. Generous
 # enough to never affect normal local use (the primary, trusted single-user
 # case); it mainly caps the DoS surface of the public demo Space, where body
 # size is attacker-controlled. Checked by Content-Length, so an honest client
@@ -79,7 +79,7 @@ def _parse_bool(value: str) -> bool:
 async def _startup() -> None:
     # Preload the English PaddleOCR model at startup so the first request is fast
     # (first ever run still downloads model weights from disk cache). This is
-    # best-effort: a failed/slow first-run download must NEVER abort startup —
+    # best-effort: a failed/slow first-run download must NEVER abort startup -
     # text-layer extraction and the online Gemini path don't need PaddleOCR at
     # all. Run it in the OCR worker thread so a slow download can't block the
     # event loop, and swallow any error (OCR lazy-loads on first real use).
@@ -132,7 +132,7 @@ async def capabilities():
         # so the front-end can offer online OCR without the visitor's own key.
         "online_demo": bool(os.environ.get("DEMO_GEMINI_KEY", "").strip()),
         # Knowledge-graph search is always supported by the backend (stdlib +
-        # numpy, no torch/networkx). It needs a Gemini key at build time — the
+        # numpy, no torch/networkx). It needs a Gemini key at build time - the
         # user's own key or, where present, the demo key (online_demo above).
         "knowledge_graph": True,
     }
@@ -183,8 +183,8 @@ async def upload(
 
     if handw:
         # is_available() imports torch/transformers on first call (multi-second
-        # on the CPU build). Offload it to the OCR worker thread — like
-        # capabilities() does — so it never stalls the event loop (which would
+        # on the CPU build). Offload it to the OCR worker thread - like
+        # capabilities() does - so it never stalls the event loop (which would
         # freeze other requests' SSE progress). create_job below already awaits
         # the same executor, so this adds no serialization the upload didn't have.
         from pipeline.jobs import _EXECUTOR
@@ -203,7 +203,7 @@ async def upload(
     pdf_bytes = await file.read()
 
     # create_job opens the PDF with PyMuPDF to validate + count pages. Run it on
-    # the single OCR worker thread so ALL fitz access stays on one thread —
+    # the single OCR worker thread so ALL fitz access stays on one thread -
     # PyMuPDF is not thread-safe even across separate Documents, and the event
     # loop could otherwise call fitz.open here concurrently with another job's
     # render on the worker thread (multi-file uploads run concurrently).
@@ -381,16 +381,16 @@ async def page_image(job_id: str, n: int, dpi: int = 150):
     except Exception:
         # A PyMuPDF render error (e.g. a page with a malformed embedded image
         # raises fitz.FileDataError / RuntimeError) must not surface as a bare
-        # 500 — the frontend <img> onerror handles a non-image response.
+        # 500 - the frontend <img> onerror handles a non-image response.
         raise HTTPException(status_code=404, detail="could not render page")
     return StreamingResponse(io.BytesIO(png), media_type="image/png")
 
 
 # ---------------------------------------------------------------------------
-# Knowledge graph (opt-in, online) — build a per-document graph from the
+# Knowledge graph (opt-in, online) - build a per-document graph from the
 # already-extracted text, then answer queries with hybrid semantic + graph-
 # traversal retrieval. These endpoints touch NO fitz/PaddleOCR, so they run on
-# the DEFAULT thread pool (run_in_executor(None, ...)) — putting them on the
+# the DEFAULT thread pool (run_in_executor(None, ...)) - putting them on the
 # single OCR worker would needlessly serialize them behind live extraction.
 # ---------------------------------------------------------------------------
 def _resolve_kg_key(explicit: str, job) -> str:
@@ -473,7 +473,7 @@ async def graph_build(
         job.knowledge_graph = graph
         job.kg_status = "ready"
     except RuntimeError as exc:
-        # A Gemini/key/quota/network failure — actionable, single-line message.
+        # A Gemini/key/quota/network failure - actionable, single-line message.
         job.kg_status = "error"
         job.kg_error = str(exc)
         raise HTTPException(status_code=400, detail=str(exc))
@@ -484,7 +484,7 @@ async def graph_build(
             status_code=502, detail="Knowledge-graph build failed unexpectedly."
         )
     finally:
-        # A client disconnect raises asyncio.CancelledError — a BaseException
+        # A client disconnect raises asyncio.CancelledError - a BaseException
         # that bypasses the except clauses above (they catch only Exception).
         # Without this, kg_status would stay stuck on "building" and 409-lock
         # every future rebuild of this document until it's evicted. Reset it.

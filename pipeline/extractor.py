@@ -111,7 +111,7 @@ def extract_page(
     # Online vision path (opt-in): send the RAW page image to Google Gemini and
     # let it transcribe (handwriting + printed). Takes precedence over the local
     # OCR/handwriting engines for any page that needs OCR. The page bytes leave
-    # this machine — gated on an explicit api key, never the default. Errors
+    # this machine - gated on an explicit api key, never the default. Errors
     # propagate to the per-page handler with an actionable message.
     if online:
         from pipeline import online_ocr

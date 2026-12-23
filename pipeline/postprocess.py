@@ -2,7 +2,7 @@
 
 Operates on the FULL list of per-page texts after extraction. A line is treated
 as a running header/footer only if a normalized version of it recurs in the top
-OR bottom band of a strong majority of pages — and it is removed ONLY from that
+OR bottom band of a strong majority of pages - and it is removed ONLY from that
 band, never from a page body.
 
 Safety properties (each guards a real failure mode found in review):
@@ -35,13 +35,13 @@ def _key(line: str) -> str:
 
     Page-number-like lines (only page-words + digits + punctuation remain) get
     their digits mapped to ``#`` so "Page 1"/"Page 2"/bare "12" all match. Every
-    other line is compared verbatim — so numbered headings and numeric data rows
+    other line is compared verbatim - so numbered headings and numeric data rows
     are NOT collapsed together and erased.
 
     The digit→``#`` collapse is gated to lines that are *plausibly a page
     number*: at most ONE digit group, OR an explicit page-word ("Page", "of",
-    …). A bare MULTI-group value — an ISO date ``2026-06-01`` (``#-#-#``), a
-    currency amount ``1,234.56`` (``#,#.#``), a numeric code — is genuinely
+    …). A bare MULTI-group value - an ISO date ``2026-06-01`` (``#-#-#``), a
+    currency amount ``1,234.56`` (``#,#.#``), a numeric code - is genuinely
     distinct per page; collapsing its skeleton would let the recurrence test
     delete real data from every page (e.g. a per-page date header or an invoice
     amount footer). Those are compared verbatim so they are never stripped.
@@ -58,7 +58,7 @@ def _bare_int(line: str):
     """Return the integer value if ``line`` is a BARE page-number-like integer.
 
     "Bare" = a single digit group, NO page-word, and nothing but that integer
-    plus surrounding punctuation/whitespace — so "5", "4521", "- 12 -" qualify,
+    plus surrounding punctuation/whitespace - so "5", "4521", "- 12 -" qualify,
     but "Page 5" (page-word), "Section 3 intro" (letters) and "1,234.56"
     (multi-group) do not. Returns ``None`` otherwise. These bare lines are the
     only ones whose page-number collapse can erase real per-page DATA, so they
@@ -83,7 +83,7 @@ def _looks_like_page_numbers(values) -> bool:
     """Do these per-page integer values look like running page numbers?
 
     ``values`` is ``None`` for a non-bare-integer key (a page-word page number or
-    a verbatim text header) — those are trusted and kept. For a BARE-integer band
+    a verbatim text header) - those are trusted and kept. For a BARE-integer band
     the values are treated as page numbers ONLY when they are non-decreasing
     across pages and span a small range (~ the page count). Arbitrary per-page
     data (IDs, measurements, amounts) is neither, so it is preserved rather than
@@ -160,7 +160,7 @@ def strip_running_headers_footers(
         ``kept_indices[p]`` is the list of ORIGINAL line indices (into
         ``page_texts[p].split("\\n")``) that survived on page ``p``. This lets a
         caller realign per-line metadata (OCR confidences) to the EXACT
-        surviving line — re-deriving the mapping by text equality misbinds
+        surviving line - re-deriving the mapping by text equality misbinds
         identical-text duplicate lines. Default False keeps the legacy
         list-of-strings return.
     """
@@ -222,7 +222,7 @@ def strip_running_headers_footers(
         for i in bot:
             if _key(lines[i]) in running_bot:
                 strip_idx.add(i)
-        # Never reduce a page to nothing — if everything would go, keep it as-is.
+        # Never reduce a page to nothing - if everything would go, keep it as-is.
         if nonblank and set(nonblank).issubset(strip_idx):
             out.append("\n".join(lines).strip("\n"))
             kept_all.append(list(range(len(lines))))  # nothing actually removed

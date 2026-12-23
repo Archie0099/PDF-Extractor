@@ -56,7 +56,7 @@ _MODELS = {
     "hi": {
         # Only genuinely Hindi-trained option found. Repo ships weights only, so
         # the processor must be assembled from the encoder + decoder base repos.
-        # Quality is modest and UNVALIDATED here — treat as experimental.
+        # Quality is modest and UNVALIDATED here - treat as experimental.
         "id": "sabaridsnfuji/Hindi_Offline_Handwritten_OCR",
         "processor": ("manual",
                       "google/vit-base-patch16-224-in21k",
@@ -198,7 +198,7 @@ class HandwritingEngine:
                 self._model.eval()
                 self._loaded = True
             except (ImportError, ModuleNotFoundError) as exc:
-                # Missing deps are DETERMINISTIC — they won't fix themselves at
+                # Missing deps are DETERMINISTIC - they won't fix themselves at
                 # runtime, so cache the failure permanently (fail fast).
                 self._error = (
                     "Handwriting model '{}' unavailable ({}). Enable it with: "

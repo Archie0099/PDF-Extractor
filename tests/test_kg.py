@@ -2,7 +2,7 @@
 
 Everything runs OFFLINE: the Gemini response parsers are exercised with canned
 dicts, the graph + hybrid retrieval are pure Python, and the build/query
-endpoints are driven with kg's two network calls monkeypatched — mirroring the
+endpoints are driven with kg's two network calls monkeypatched - mirroring the
 "never touch the network, never echo the key" approach in tests/test_online_ocr.py.
 """
 
@@ -54,7 +54,7 @@ def test_parse_triple_payload_drops_incomplete_triples():
 
 
 def test_parse_triple_payload_empty_on_garbage():
-    # A non-JSON candidate must not raise — one odd page can't fail the build.
+    # A non-JSON candidate must not raise - one odd page can't fail the build.
     payload = {"candidates": [{"content": {"parts": [{"text": "not json at all"}]}}]}
     assert kg._parse_triple_payload(payload) == {"entities": [], "triples": []}
 
@@ -71,7 +71,7 @@ def test_parse_embed_payload_ok():
 
 
 def test_parse_embed_payload_count_mismatch_raises():
-    # A silent count mismatch would misalign vectors with nodes — must raise.
+    # A silent count mismatch would misalign vectors with nodes - must raise.
     with pytest.raises(RuntimeError):
         kg._parse_embed_payload({"embeddings": [{"values": [1.0]}]}, 2)
 
@@ -90,7 +90,7 @@ def test_extract_triples_malformed_key_never_echoed():
 
 
 def test_extract_triples_empty_text_no_network():
-    # Empty text returns immediately, before any HTTP — safe to call with junk key.
+    # Empty text returns immediately, before any HTTP - safe to call with junk key.
     assert kg.extract_triples("   ", api_key="AIzaWhatever") == {"entities": [], "triples": []}
 
 
@@ -150,7 +150,7 @@ def test_pick_embedding_model_falls_back_when_discovery_fails(monkeypatch):
 
 
 def test_pick_embedding_model_caches_per_key(monkeypatch):
-    # The cache must be keyed by the API key — on the multi-user Space, one
+    # The cache must be keyed by the API key - on the multi-user Space, one
     # visitor's key must not pin the embedding model for everyone.
     monkeypatch.setattr(kg, "_EMBED_MODEL_RESOLVED", {})
     seen = []
@@ -313,7 +313,7 @@ def test_search_reports_lexical_when_query_vector_dim_mismatches():
     g._add_triple("Archit", "studies at", "BITS Pilani", 1)
     g.set_vectors(np.eye(g.num_nodes, dtype="float32"))
     res = g.search("BITS", query_vec=np.ones((99,), dtype="float32"), top_k=1)
-    assert res["mode"] == "lexical"  # NOT "semantic" — it actually fell back
+    assert res["mode"] == "lexical"  # NOT "semantic" - it actually fell back
     assert "BITS Pilani" in [a["entity"] for a in res["answers"]]
 
 
@@ -335,7 +335,7 @@ def test_build_graph_isolates_a_failing_page(monkeypatch):
 
 def test_build_graph_extracts_pages_concurrently(monkeypatch):
     # Per-page Gemini calls must fan across the shared pool, not run strictly
-    # sequentially — verified by observing >1 worker thread doing the work while
+    # sequentially - verified by observing >1 worker thread doing the work while
     # the result stays correct and in page order.
     import threading
 
@@ -395,7 +395,7 @@ def test_parse_triple_payload_preserves_inner_backticks():
 
 # ------------------------- no-leak / serialization ---------------------------
 def test_job_to_dict_excludes_graph_and_key():
-    """The graph (and the API key) must never appear in the client-facing dict —
+    """The graph (and the API key) must never appear in the client-facing dict -
     to_dict() is an explicit allow-list, so a new field is hidden by default."""
     from pipeline.jobs import Job
 
@@ -492,7 +492,7 @@ def test_graph_build_unknown_job_404(client):
 
 # ---------------- read-phase network errors (contract + isolation) -----------
 class _ReadFailsResp:
-    """A urlopen() context manager whose body read() raises — a mid-body drop."""
+    """A urlopen() context manager whose body read() raises - a mid-body drop."""
     def __init__(self, err):
         self._err = err
     def read(self):

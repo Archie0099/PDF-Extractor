@@ -1,4 +1,4 @@
-"""Tests for pipeline.online_ocr — the optional Gemini client.
+"""Tests for pipeline.online_ocr - the optional Gemini client.
 
 These run fully offline (no network): they exercise key sanitization, response
 parsing, and the documented "only ever raise a single-line RuntimeError, never

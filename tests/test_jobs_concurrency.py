@@ -5,7 +5,7 @@ PyMuPDF/MuPDF is not thread-safe even across separate Document objects, and the
 app already routes page rendering through a single-worker executor for exactly
 this reason. But create_job's validation open and run()'s doc open/close used to
 run on the event-loop thread, so a concurrent multi-file upload could have the
-event loop inside fitz.open while the worker thread was inside get_pixmap — two
+event loop inside fitz.open while the worker thread was inside get_pixmap - two
 threads in MuPDF at once. This test pins every fitz.open to the 'ocr-worker'
 thread by recording the calling thread name through the real upload->run path.
 """
@@ -43,7 +43,7 @@ def _born_digital():
 
 def test_all_fitz_open_calls_run_on_the_ocr_worker(client, record_fitz_threads):
     # Upload (create_job opens), let run() open/close, then render a page image
-    # (render_page_png opens) — every one must be on the single ocr-worker thread.
+    # (render_page_png opens) - every one must be on the single ocr-worker thread.
     pdf = _born_digital()
     record_fitz_threads.clear()  # drop the test's own PDF-construction open()
     r = client.post(
@@ -90,7 +90,7 @@ def test_run_refreshes_last_access_on_completion():
 
 def test_upload_handwriting_probe_runs_off_event_loop(client, monkeypatch):
     # /api/upload must not run is_available() (which imports torch/transformers)
-    # on the event loop — it is offloaded to the OCR worker thread like
+    # on the event loop - it is offloaded to the OCR worker thread like
     # /api/capabilities. Record the thread the probe runs on.
     import pipeline.handwriting as hw
 

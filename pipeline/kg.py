@@ -1,8 +1,8 @@
 """Optional knowledge-graph + embedding search over EXTRACTED text (Gemini).
 
 After a PDF is extracted, this module turns its per-page text into a small
-**knowledge graph** — typed entities (nodes) joined by ``(subject, predicate,
-object)`` triples (edges) — embeds every node into a vector space, and answers a
+**knowledge graph** - typed entities (nodes) joined by ``(subject, predicate,
+object)`` triples (edges) - embeds every node into a vector space, and answers a
 query by combining **semantic vector search** (conceptually-related entities)
 with **explicit graph traversal** (following the facts). The answer is
 *explainable*: every result carries the supporting triples and the page each
@@ -69,11 +69,11 @@ _BATCH_EMBED_URL = _API_BASE + "/{model}:batchEmbedContents"
 _EMBED_URL = _API_BASE + "/{model}:embedContent"  # single-item fallback
 
 # Triple extraction must default to a FREE-TIER model (Flash). Pro/preview
-# models return HTTP 429 limit:0 on the free tier — see online_ocr notes.
+# models return HTTP 429 limit:0 on the free tier - see online_ocr notes.
 DEFAULT_TRIPLE_MODEL = "gemini-2.5-flash"
 
 # Embeddings: the wire format wants the "models/" prefix in the per-request
-# "model" field. The embedding model id has CHANGED over time — Google retired
+# "model" field. The embedding model id has CHANGED over time - Google retired
 # `text-embedding-004` on v1beta (it now 404s) in favour of `gemini-embedding-001`.
 # So we DON'T trust a single hard-coded id: build_graph DISCOVERS the model the
 # key can actually use via ModelService.ListModels (`_pick_embedding_model`),
@@ -102,7 +102,7 @@ _RETRY_BASE_DELAY = 1.5  # seconds; doubled each attempt
 
 # Build scalability: per-page triple extraction is one (I/O-bound) Gemini call
 # each, so they're fanned across this SHARED, bounded pool instead of running
-# strictly sequentially — a multi-page build is ~Nx faster on a key with real
+# strictly sequentially - a multi-page build is ~Nx faster on a key with real
 # throughput. The pool is module-level on purpose: being shared, it also caps the
 # TOTAL number of concurrent Gemini calls across simultaneous builds/users, so one
 # big document can't blow the rate limit for everyone. Overshoot of the provider's
@@ -129,7 +129,7 @@ _TRIPLE_PROMPT = (
     "extractable facts, return empty lists.\n\nTEXT:\n"
 )
 
-# Response schema for generateContent — keeps output a strict JSON object.
+# Response schema for generateContent - keeps output a strict JSON object.
 _TRIPLE_SCHEMA = {
     "type": "OBJECT",
     "properties": {
@@ -162,7 +162,7 @@ _TRIPLE_SCHEMA = {
 
 
 # ---------------------------------------------------------------------------
-# Low-level HTTP (stdlib) — mirrors online_ocr's request/error handling.
+# Low-level HTTP (stdlib) - mirrors online_ocr's request/error handling.
 # ---------------------------------------------------------------------------
 class GeminiHTTPError(RuntimeError):
     """A friendly, KEY-FREE Gemini HTTP error that also carries the status code.
@@ -182,7 +182,7 @@ def _post_json(url: str, body: dict, api_key: str, *, timeout: float) -> dict:
 
     ``api_key`` must already be sanitized via ``_clean_key``. Retries 429/503
     with exponential backoff, then maps any HTTP/network/non-JSON failure to a
-    single-line RuntimeError (never echoing the key — ``_friendly_http_error``
+    single-line RuntimeError (never echoing the key - ``_friendly_http_error``
     reads only the API's own error body).
     """
     data = json.dumps(body).encode("utf-8")
@@ -219,8 +219,8 @@ def _post_json(url: str, body: dict, api_key: str, *, timeout: float) -> dict:
             ) from None
         except (OSError, http.client.HTTPException) as err:
             # The connection dropped mid-body: urlopen() returned headers but
-            # response.read() failed (e.g. ConnectionResetError — an OSError not
-            # wrapped in URLError — or http.client.IncompleteRead, which isn't
+            # response.read() failed (e.g. ConnectionResetError - an OSError not
+            # wrapped in URLError - or http.client.IncompleteRead, which isn't
             # even an OSError). This clause MUST sit after URLError/TimeoutError
             # (both OSError subclasses). Mapping it to a single-line RuntimeError
             # keeps the "_post_json only ever raises RuntimeError" contract that
@@ -260,7 +260,7 @@ def _resolve_model(model, default: str) -> str:
 
 # Process-level cache of the discovered embedding model, keyed by a HASH of the
 # API key (never the key itself). Different keys/projects can have access to
-# different models — on the multi-user demo Space the first visitor's key must
+# different models - on the multi-user demo Space the first visitor's key must
 # NOT pin the model for everyone. Only a SUCCESSFUL discovery is cached, so a
 # transient failure that fell back to the default is retried next time.
 _EMBED_MODEL_RESOLVED: dict = {}
@@ -339,7 +339,7 @@ def _pick_embedding_model(api_key, requested=None, *, timeout=30) -> str:
         available = set()
     chosen = next((m for m in EMBED_MODEL_PREFERENCE if m in available), None)
     if not chosen and available:
-        # An unfamiliar but embedding-capable model — prefer one that looks like
+        # An unfamiliar but embedding-capable model - prefer one that looks like
         # an embedding model, else just take the first deterministically.
         chosen = next(
             (m for m in sorted(available) if "embedding" in m.lower()),
@@ -352,7 +352,7 @@ def _pick_embedding_model(api_key, requested=None, *, timeout=30) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Response parsers (pure functions — unit-tested with canned dicts, no network).
+# Response parsers (pure functions - unit-tested with canned dicts, no network).
 # ---------------------------------------------------------------------------
 def _response_text(payload: dict) -> str:
     """Concatenate the text parts of a generateContent response.
@@ -387,13 +387,13 @@ def _parse_triple_payload(payload: dict) -> dict:
     The model is asked to return a JSON object (responseMimeType=application/json),
     so the candidate text is itself a JSON string. We parse it and coerce every
     field to clean strings, dropping malformed/empty rows. Never raises on a
-    merely-empty or slightly-malformed result — returns empty lists instead, so
+    merely-empty or slightly-malformed result - returns empty lists instead, so
     one odd page can't fail the whole build.
     """
     text = _response_text(payload).strip()
     if not text:
         return {"entities": [], "triples": []}
-    # Strip a ```json ... ``` fence if the model wrapped its JSON in one — but
+    # Strip a ```json ... ``` fence if the model wrapped its JSON in one - but
     # only the fence markers, so backticks legitimately inside the content
     # (e.g. a value with a code span) are preserved.
     if text.startswith("```"):
@@ -487,7 +487,7 @@ def extract_triples(text: str, *, api_key, model=None, timeout: float = 120) -> 
 
     Returns ``{"entities": [{"name","type"}], "triples":
     [{"subject","predicate","object"}]}``. Provenance (the source page) is NOT
-    returned by the model — the caller attaches it.
+    returned by the model - the caller attaches it.
     """
     if not is_configured(api_key):
         raise RuntimeError(
@@ -527,7 +527,7 @@ def embed_texts(
     """Embed a list of strings into an ``(n, dim)`` float32 matrix via Gemini.
 
     ``task_type`` should be ``RETRIEVAL_DOCUMENT`` for the graph's nodes and
-    ``RETRIEVAL_QUERY`` for the search query — the embedding model uses it to
+    ``RETRIEVAL_QUERY`` for the search query - the embedding model uses it to
     tune the vectors for retrieval, a real accuracy win. Batches at 100 inputs
     per request (Gemini's cap) and concatenates in order. Pass an explicit
     ``model`` (typically resolved by :func:`_pick_embedding_model`); the default
@@ -593,7 +593,7 @@ class KnowledgeGraph:
     Nodes are entities; edges are ``(subject, predicate, object)`` triples, each
     carrying the page it came from (provenance). Node vectors live in a parallel
     float32 matrix (L2-normalized for cosine). Everything is plain Python +
-    numpy — no networkx, no external store — so it evicts with its ``Job`` and
+    numpy - no networkx, no external store - so it evicts with its ``Job`` and
     serializes only via the explicit ``to_*`` methods (never leaked by accident).
     """
 
@@ -936,7 +936,7 @@ def build_graph(
     Parameters
     ----------
     pages : list[tuple[int, str]]
-        ``(page_number, text)`` pairs — typically
+        ``(page_number, text)`` pairs - typically
         ``[(p.page, p.text) for p in job.pages if p.status == "done"]``.
     api_key : str
         A Gemini API key (required; this is the opt-in online feature).
@@ -952,7 +952,7 @@ def build_graph(
     Per-page triple extraction is fanned across a shared bounded pool
     (``_EXTRACT_POOL``), so a multi-page build is much faster on a key with real
     throughput; the shared pool also caps total concurrent Gemini calls. Each
-    page is isolated — a single failed page is skipped and counted
+    page is isolated - a single failed page is skipped and counted
     (``pages_failed``); only an all-pages failure raises. Embedding failure is
     non-fatal (``embed_error`` set, lexical search retained).
 
@@ -1002,7 +1002,7 @@ def build_graph(
             graph._add_triple(t["subject"], t["predicate"], t["object"], page=page_no)
 
     # If EVERY page failed, this is a systemic failure (bad key / quota / network),
-    # not "a document with no facts" — surface it instead of returning an empty graph.
+    # not "a document with no facts" - surface it instead of returning an empty graph.
     if usable and graph.pages_failed == len(usable):
         raise last_error or RuntimeError(
             "Knowledge-graph extraction failed for every page."
@@ -1031,7 +1031,7 @@ def build_graph(
             # drop its per-key cache entry so the NEXT build re-discovers a
             # working model instead of pinning the dead one for the whole process
             # lifetime. Only for discovery (no explicit embed_model) and only on a
-            # model-not-found 404 — a transient 429/quota must NOT evict a good id.
+            # model-not-found 404 - a transient 429/quota must NOT evict a good id.
             if (
                 isinstance(exc, GeminiHTTPError)
                 and exc.code == 404

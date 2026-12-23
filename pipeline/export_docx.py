@@ -14,7 +14,7 @@ import re
 # "surrogates not allowed"). We keep the only valid C0 controls (tab, newline,
 # carriage return) and strip the rest. A form-feed (U+000C) is the common
 # offender: PDF text layers emit it as a page/section separator. Lone surrogates
-# (U+D800-U+DFFF) and the non-characters U+FFFE/U+FFFF are the others — PyMuPDF
+# (U+D800-U+DFFF) and the non-characters U+FFFE/U+FFFF are the others - PyMuPDF
 # can emit U+FFFE from a broken/byte-swapped ToUnicode CMap, so it reaches Word
 # export organically and would otherwise abort the ENTIRE multi-document export.
 _XML_ILLEGAL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
@@ -40,7 +40,7 @@ def build_docx(documents: list) -> bytes:
 
     The whole payload is untrusted (it comes from an HTTP body), so this never
     raises on a malformed shape, an XML-illegal control character in any string,
-    or a non-finite (NaN/Infinity) confidence — it degrades gracefully instead.
+    or a non-finite (NaN/Infinity) confidence - it degrades gracefully instead.
     """
     from docx import Document  # imported lazily so import of this module is cheap
 
@@ -69,7 +69,7 @@ def build_docx(documents: list) -> bytes:
             source = p.get("source")
             conf = p.get("confidence")
             # Guard finiteness: json.loads accepts bare NaN/Infinity, and
-            # round(nan)/round(inf) raise — which would 500 the export.
+            # round(nan)/round(inf) raise - which would 500 the export.
             if source == "ocr":
                 if (
                     isinstance(conf, (int, float))
