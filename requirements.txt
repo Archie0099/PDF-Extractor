@@ -1,12 +1,18 @@
-paddleocr==2.7.3
-paddlepaddle==2.6.2
-pymupdf==1.24.9
-opencv-python-headless==4.10.0.84
-numpy==1.26.4
-scikit-image==0.25.2
-pillow==10.4.0
+# Web server
 fastapi==0.111.1
 uvicorn==0.30.3
 python-multipart==0.0.9
-python-docx==1.2.0
+# PDF and pictures
+pymupdf==1.24.9
 pikepdf==10.8.0
+pillow==12.3.0
+pillow-heif==1.8.1
+# OCR (PP-OCRv6 on ONNX Runtime, CPU only)
+rapidocr==3.10.1
+onnxruntime==1.23.2
+opencv-python-headless==4.11.0.86
+numpy==1.26.4
+python-bidi==0.6.12
+# Exports
+python-docx==1.2.0
+openpyxl==3.1.5

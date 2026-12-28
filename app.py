@@ -1,395 +1,569 @@
-"""PDF text extraction app - FastAPI backend.
+"""PDF Extractor - the web server.
 
-Run locally with:
-    uvicorn app:app --reload
-(serves on http://127.0.0.1:8000)
+    python -m uvicorn app:app --port 8000
 
-Local and CPU-only by default. An online OCR path (Google Gemini) is optional
-and off unless you supply your own API key.
+then open http://127.0.0.1:8000. Everything runs on this computer. The only
+thing that can leave it is a page sent to Google Gemini, and only when the user
+switches that on.
 """
 
+import asyncio
 import io
 import json
 import os
-import asyncio
+import re
+import zipfile
+from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import quote
 
-from fastapi import FastAPI, UploadFile, File, Form, HTTPException, Body
-from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
+from fastapi import Body, FastAPI, File, Form, HTTPException, Query, UploadFile
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from pipeline.jobs import manager
-from pipeline.ocr_engine import engine
-from pipeline.export_docx import build_docx
-from pipeline.analyze import suggest_settings
+from pipeline import export, searchable
+from pipeline.intake import PasswordNeeded
+from pipeline.jobs import WORKER, manager
+from pipeline.ocr_engine import DEFAULT_LANG, LANGUAGES, engine
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 INDEX_HTML = STATIC_DIR / "index.html"
 
-app = FastAPI(title="Local PDF Text Extractor")
+# Larger uploads are refused before they are read into memory.
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 
-# Serve static assets (CSS/JS) locally - no external CDN/network dependency.
-app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
-
-# Reject oversized request bodies early - before FastAPI buffers/spools the
-# upload - so a huge (or many concurrent) POST can't exhaust memory. Generous
-# enough to never affect normal local use (the primary, trusted single-user
-# case); it mainly caps the DoS surface of the public demo Space, where body
-# size is attacker-controlled. Checked by Content-Length, so an honest client
-# (browser / curl) is rejected before the body is read.
-MAX_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB
-
-
-@app.middleware("http")
-async def _limit_request_body(request, call_next):
-    cl = request.headers.get("content-length")
-    if cl:
-        try:
-            oversized = int(cl) > MAX_UPLOAD_BYTES
-        except ValueError:
-            oversized = False
-        if oversized:
-            return JSONResponse(
-                {"detail": "Request body exceeds the {} MB limit.".format(
-                    MAX_UPLOAD_BYTES // (1024 * 1024))},
-                status_code=413,
-            )
-    return await call_next(request)
-
-# Hold strong references to fire-and-forget background tasks: asyncio keeps only
-# a weak reference to a Task, so a bare create_task() result can in principle be
-# GC'd mid-flight ("Task was destroyed but it is pending"). Keeping them here and
-# discarding on completion makes the lifetime explicit.
+# asyncio only keeps weak references to tasks; hold them until they finish.
 _BG_TASKS: set = set()
 
 
-def _spawn(coro) -> None:
+def _spawn(coro) -> asyncio.Task:
     task = asyncio.create_task(coro)
     _BG_TASKS.add(task)
     task.add_done_callback(_BG_TASKS.discard)
+    return task
 
 
-def _parse_bool(value: str) -> bool:
-    """Parse a form string into a bool. true/1/yes (case-insensitive) -> True."""
-    return str(value).strip().lower() in ("true", "1", "yes")
+def _parse_bool(value) -> bool:
+    return str(value).strip().lower() in ("true", "1", "yes", "on")
 
 
-@app.on_event("startup")
-async def _startup() -> None:
-    # Preload the English PaddleOCR model at startup so the first request is fast
-    # (first ever run still downloads model weights from disk cache). This is
-    # best-effort: a failed/slow first-run download must NEVER abort startup -
-    # text-layer extraction and the online Gemini path don't need PaddleOCR at
-    # all. Run it in the OCR worker thread so a slow download can't block the
-    # event loop, and swallow any error (OCR lazy-loads on first real use).
-    from pipeline.jobs import _EXECUTOR
-
-    async def _safe_warmup() -> None:
+@asynccontextmanager
+async def _lifespan(_app):
+    async def warm() -> None:
+        # Best effort: a failure here must never stop the server, since typed
+        # PDFs and Gemini need no local model. It is tried again on first use.
         try:
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(_EXECUTOR, engine.warmup, "en")
+            await asyncio.get_running_loop().run_in_executor(WORKER, engine.warmup)
         except Exception:
             pass
 
-    _spawn(_safe_warmup())
+    _spawn(warm())
+    yield
 
 
+app = FastAPI(title="Local PDF Extractor", lifespan=_lifespan)
+
+
+class _Assets(StaticFiles):
+    """Static files the browser must check for changes, so an update shows up on
+    a normal refresh."""
+
+    async def get_response(self, path, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
+
+
+app.mount("/static", _Assets(directory=str(STATIC_DIR)), name="static")
+
+
+class _BodyLimit:
+    """Refuse oversized request bodies, whether or not the sender admits the size."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        refusal = JSONResponse(
+            {"detail": "This file is over the {} MB limit.".format(
+                MAX_UPLOAD_BYTES // (1024 * 1024))}, status_code=413)
+        declared = dict(scope["headers"]).get(b"content-length", b"")
+        if declared.isdigit() and int(declared) > MAX_UPLOAD_BYTES:
+            return await refusal(scope, receive, send)
+        seen = 0
+        over = started = False
+
+        async def counted():
+            nonlocal seen, over
+            message = await receive()
+            seen += len(message.get("body", b""))
+            if seen > MAX_UPLOAD_BYTES:
+                over = True
+                raise ValueError("request body too large")
+            return message
+
+        async def guarded(message):
+            nonlocal started
+            if over and not started:
+                return  # our own reply is sent instead
+            started = True
+            await send(message)
+
+        try:
+            await self.app(scope, counted, guarded)
+        except ValueError:
+            if not over:
+                raise
+        if over and not started:
+            await refusal(scope, receive, send)
+
+
+app.add_middleware(_BodyLimit)
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def _job(job_id: str):
+    job = manager.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="job not found")
+    return job
+
+
+def _page(job, number: int):
+    if number < 1 or number > job.total_pages:
+        raise HTTPException(status_code=404, detail="page not found")
+    return job.pages[number - 1]
+
+
+def _demo_key() -> str:
+    return os.environ.get("DEMO_GEMINI_KEY", "").strip()
+
+
+def _in_worker(fn, *args):
+    """Run on the PDF thread, ahead of queued page reading."""
+    return asyncio.get_running_loop().run_in_executor(WORKER.urgent, fn, *args)
+
+
+def _in_pool(fn, *args):
+    return asyncio.get_running_loop().run_in_executor(None, fn, *args)
+
+
+# ---------------------------------------------------------------------------
+# Page and capabilities
+# ---------------------------------------------------------------------------
 @app.get("/")
 async def index():
-    """Serve the single-page front-end."""
-    return FileResponse(str(INDEX_HTML))
-
-
-# Cache the (deterministic) optional-feature probe so torch/transformers are
-# imported at most once.
-_CAPABILITIES: dict = {}
+    page = INDEX_HTML.read_text(encoding="utf-8")
+    if os.environ.get("SPACE_ID"):  # set by Hugging Face: this is the public demo
+        page = page.replace("<html ", "<html data-hosted ", 1)
+    return HTMLResponse(page, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/api/capabilities")
 async def capabilities():
-    """Report which optional features are usable in THIS deployment.
+    """What this installation can do, so the page only offers what works."""
+    from pipeline.handwriting import is_available
 
-    Local handwriting (TrOCR) needs torch + transformers, which the lean hosted
-    build omits. The front-end reads this to disable the handwriting toggle
-    gracefully and point users to online OCR, instead of letting a page fail
-    mid-extraction with a missing-dependency error.
-    """
-    if "handwriting" not in _CAPABILITIES:
-        from pipeline.jobs import _EXECUTOR
-        from pipeline.handwriting import is_available
-
-        loop = asyncio.get_running_loop()
-        try:
-            _CAPABILITIES["handwriting"] = await loop.run_in_executor(
-                _EXECUTOR, is_available
-            )
-        except Exception:
-            _CAPABILITIES["handwriting"] = False
     return {
-        "handwriting": bool(_CAPABILITIES["handwriting"]),
-        # True when this deployment provides a shared Gemini key (a Space secret),
-        # so the front-end can offer online OCR without the visitor's own key.
-        "online_demo": bool(os.environ.get("DEMO_GEMINI_KEY", "").strip()),
-        # Knowledge-graph search is always supported by the backend (stdlib +
-        # numpy, no torch/networkx). It needs a Gemini key at build time - the
-        # user's own key or, where present, the demo key (online_demo above).
+        "handwriting": bool(is_available()),
+        # A shared Gemini key is provided by the host (the public demo).
+        "online_demo": bool(_demo_key()),
         "knowledge_graph": True,
+        "languages": [{"code": c, "label": label, "download": script is not None}
+                      for c, (label, script) in LANGUAGES.items()],
+        "max_upload_mb": MAX_UPLOAD_BYTES // (1024 * 1024),
     }
+
+
+# ---------------------------------------------------------------------------
+# Upload
+# ---------------------------------------------------------------------------
+_NO_HANDWRITING = ("The offline handwriting model is not installed. See "
+                   "requirements-handwriting.txt.")
 
 
 @app.post("/api/upload")
 async def upload(
     file: UploadFile = File(...),
     mode: str = Form("max"),
-    lang: str = Form("en"),
-    preprocess: str = Form("true"),
-    binarize: str = Form("false"),
+    lang: str = Form(DEFAULT_LANG),
     handwriting: str = Form("false"),
     online: str = Form("false"),
     online_key: str = Form(""),
     online_model: str = Form(""),
     force_ocr: str = Form("false"),
     remove_headers: str = Form("true"),
+    password: str = Form(""),
+    client: str = Form(""),
 ):
-    """Accept a PDF upload, create a job, and kick off background processing."""
-    pre = _parse_bool(preprocess)
-    binar = _parse_bool(binarize)
-    handw = _parse_bool(handwriting)
-    onl = _parse_bool(online)
-    okey = (online_key or "").strip()
-    omodel = (online_model or "").strip()
-    force = _parse_bool(force_ocr)
-    rm_headers = _parse_bool(remove_headers)
+    """Take a PDF or picture, create a job and start reading it."""
+    if mode not in ("max", "fast"):
+        raise HTTPException(status_code=400, detail="mode must be 'max' or 'fast'")
+    if lang not in LANGUAGES:
+        raise HTTPException(status_code=400, detail="Unknown language: {}".format(lang[:20]))
+    use_online = _parse_bool(online)
+    key = online_key.strip() or (_demo_key() if use_online else "")
+    if use_online and not key:
+        raise HTTPException(status_code=400, detail=(
+            "Online OCR needs a Gemini API key. Enter your free key from "
+            "aistudio.google.com, or turn Online OCR off."))
 
-    # Cheap validations BEFORE buffering the whole upload into memory, so a
-    # request that will be rejected anyway doesn't pay a full file read.
-    #
-    # A deployment may provide a shared demo key via the DEMO_GEMINI_KEY env var
-    # (set as a Space secret, never committed to the repo). Fall back to it when
-    # the visitor turns on online OCR without supplying their own key, so the
-    # hosted demo works out of the box. The user's own key always takes
-    # precedence; this only fills in a blank.
-    if onl and not okey:
-        okey = os.environ.get("DEMO_GEMINI_KEY", "").strip()
-    if onl and not okey:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Online OCR needs a Gemini API key. Enter your free key from "
-                "aistudio.google.com, or turn Online OCR off."
-            ),
-        )
-
-    if handw:
-        # is_available() imports torch/transformers on first call (multi-second
-        # on the CPU build). Offload it to the OCR worker thread - like
-        # capabilities() does - so it never stalls the event loop (which would
-        # freeze other requests' SSE progress). create_job below already awaits
-        # the same executor, so this adds no serialization the upload didn't have.
-        from pipeline.jobs import _EXECUTOR
+    use_handwriting = _parse_bool(handwriting)
+    if use_handwriting:
         from pipeline.handwriting import is_available
-        loop = asyncio.get_running_loop()
-        if not await loop.run_in_executor(_EXECUTOR, is_available):
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    "Handwriting mode needs extra packages. In the project venv "
-                    "run: pip install transformers torch  (first use also "
-                    "downloads the TrOCR model, a few hundred MB)."
-                ),
-            )
+        if not is_available():
+            raise HTTPException(status_code=400, detail=_NO_HANDWRITING)
 
-    pdf_bytes = await file.read()
-
-    # create_job opens the PDF with PyMuPDF to validate + count pages. Run it on
-    # the single OCR worker thread so ALL fitz access stays on one thread -
-    # PyMuPDF is not thread-safe even across separate Documents, and the event
-    # loop could otherwise call fitz.open here concurrently with another job's
-    # render on the worker thread (multi-file uploads run concurrently).
-    from pipeline.jobs import _EXECUTOR
-    loop = asyncio.get_running_loop()
+    data = await file.read()
     try:
-        job = await loop.run_in_executor(
-            _EXECUTOR,
-            lambda: manager.create_job(
-                file.filename or "document.pdf",
-                pdf_bytes,
-                mode=mode,
-                lang=lang,
-                preprocess=pre,
-                binarize=binar,
-                handwriting=handw,
-                online=onl,
-                online_key=okey,
-                online_model=omodel,
-                force_ocr=force,
-                remove_headers=rm_headers,
-            ),
-        )
+        job = await _in_worker(lambda: manager.create_job(
+            file.filename or "document.pdf", data, password=password,
+            mode=mode, lang=lang, handwriting=use_handwriting, online=use_online,
+            online_key=key, online_model=online_model.strip(),
+            force_ocr=_parse_bool(force_ocr),
+            remove_headers=_parse_bool(remove_headers), client=client[:64]))
+    except PasswordNeeded as exc:
+        return JSONResponse({"detail": str(exc),
+                             "code": "password_wrong" if exc.wrong else "password_needed"},
+                            status_code=400)
     except ValueError as exc:
-        # encrypted / corrupt / otherwise unreadable PDF
         raise HTTPException(status_code=400, detail=str(exc))
-
-    # Launch processing as a background task; progress is streamed over SSE.
     _spawn(manager.run(job))
-
-    return {
-        "job_id": job.job_id,
-        "filename": job.filename,
-        "total_pages": job.total_pages,
-        "status": job.status,
-    }
+    return {"job_id": job.job_id, "filename": job.filename,
+            "total_pages": job.total_pages, "status": job.status}
 
 
 @app.post("/api/online/validate")
 async def online_validate(api_key: str = Form(...)):
-    """Validate a Gemini API key and return the vision models it can use.
-
-    Lets the UI confirm the key works (and populate the model dropdown) before
-    the user runs a whole document. Never stores the key server-side.
-    """
+    """Check a Gemini key and list the models it can use. The key is not kept."""
     from pipeline import online_ocr
 
-    def _check():
-        all_models = online_ocr.list_models(api_key)
-        supported = [m for m in online_ocr.SUPPORTED_MODELS if m in set(all_models)]
-        return {
-            "ok": True,
-            "supported": supported,
-            "recommended": online_ocr.best_available_model(all_models),
-        }
+    def check():
+        available = online_ocr.list_models(api_key)
+        return {"ok": True, "supported": online_ocr.usable_models(available),
+                "recommended": online_ocr.best_available_model(available)}
 
-    loop = asyncio.get_running_loop()
     try:
-        return await loop.run_in_executor(None, _check)
+        return await _in_pool(check)
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
-    except Exception:  # never surface a bare 500 from a key check
-        raise HTTPException(
-            status_code=502, detail="Online key check failed unexpectedly."
-        )
-
-
-@app.post("/api/analyze")
-async def analyze(
-    file: UploadFile = File(...),
-    lang: str = Form("en"),
-):
-    """Sample 1-2 pages and recommend the best settings for THIS document.
-
-    Opt-in and fast. Runs the CPU-bound sweep in the OCR worker thread pool so
-    it never stalls the event loop / SSE streams, and so it never runs OCR
-    concurrently with a live extraction job (PaddleOCR is not thread-safe).
-    """
-    pdf_bytes = await file.read()
-    if not pdf_bytes:
-        raise HTTPException(status_code=400, detail="empty file")
-    from pipeline.jobs import _EXECUTOR
-    loop = asyncio.get_running_loop()
-    result = await loop.run_in_executor(
-        _EXECUTOR, lambda: suggest_settings(pdf_bytes, lang=lang)
-    )
-    return result
-
-
-@app.post("/api/export/docx")
-async def export_docx(payload: dict = Body(...)):
-    """Build a .docx from the posted extracted documents and stream it back."""
-    documents = payload.get("documents", []) if isinstance(payload, dict) else []
-    loop = asyncio.get_running_loop()
-    # build_docx is hardened to never raise on a malformed/hostile payload, but
-    # keep a belt-and-suspenders guard so a single bad export can't 500.
-    try:
-        data = await loop.run_in_executor(None, build_docx, documents)
     except Exception:
-        raise HTTPException(status_code=400, detail="Could not build the Word document.")
-    return StreamingResponse(
-        io.BytesIO(data),
-        media_type=(
-            "application/vnd.openxmlformats-officedocument."
-            "wordprocessingml.document"
-        ),
-        headers={"Content-Disposition": 'attachment; filename="extraction.docx"'},
-    )
+        raise HTTPException(status_code=502, detail="Online key check failed unexpectedly.")
+
+
+# ---------------------------------------------------------------------------
+# Live updates
+# ---------------------------------------------------------------------------
+def _sse(events):
+    async def body():
+        async for event in events:
+            yield ": keep-alive\n\n" if event is None else "data: {}\n\n".format(json.dumps(event))
+
+    return StreamingResponse(body(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+@app.get("/api/stream")
+async def stream_client(client: str = Query(..., min_length=8, max_length=64),
+                        have: str = Query("", max_length=8000)):
+    """One stream for every file of a browser tab. ``have`` is a comma-separated
+    list of ``job_id:rev`` the tab already holds."""
+    known = {}
+    for item in have.split(","):
+        job_id, _, rev = item.partition(":")
+        if rev.isdigit():
+            known[job_id] = int(rev)
+    return _sse(manager.client_events(client, known))
 
 
 @app.get("/api/jobs/{job_id}")
 async def get_job(job_id: str):
-    """Return the current full state of a job."""
-    job = manager.get(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="job not found")
-    return job.to_dict()
+    return _job(job_id).to_dict()
 
 
 @app.get("/api/jobs/{job_id}/stream")
 async def stream_job(job_id: str):
-    """Stream per-page progress events as Server-Sent Events."""
-    job = manager.get(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="job not found")
-
-    async def event_generator():
-        async for event in manager.events(job_id):
-            yield f"data: {json.dumps(event)}\n\n"
-            etype = event.get("type")
-            if etype in ("done", "error", "cancelled"):
-                break
-
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    """Updates for one job, ending when it does. Handy for scripts."""
+    _job(job_id)
+    return _sse(manager.events(job_id))
 
 
+# ---------------------------------------------------------------------------
+# Working with a job
+# ---------------------------------------------------------------------------
 @app.post("/api/jobs/{job_id}/cancel")
 async def cancel_job(job_id: str):
-    """Request cancellation of a running job."""
-    job = manager.get(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="job not found")
+    _job(job_id)
     manager.cancel(job_id)
     return {"status": "cancelling"}
 
 
 @app.delete("/api/jobs/{job_id}")
 async def delete_job(job_id: str):
-    """Remove a job and free its in-memory PDF bytes. Idempotent (always 200)."""
+    """Forget a job and free its memory. Safe to repeat."""
     manager.delete(job_id)
     return {"status": "deleted"}
 
 
-@app.get("/api/jobs/{job_id}/pages/{n}/image")
-async def page_image(job_id: str, n: int, dpi: int = 150):
-    """Render a 1-based page to PNG and stream it back."""
-    job = manager.get(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="job not found")
-    # Clamp DPI to a sane range so a degenerate ?dpi= (0, negative, or huge)
-    # can't crash the renderer (fitz error / giant allocation) into a 500.
-    dpi = max(36, min(600, dpi))
+@app.put("/api/jobs/{job_id}/pages/{n}")
+async def edit_page(job_id: str, n: int, payload: dict = Body(...)):
+    """Save the user's corrected text, so every export and the graph use it."""
+    job = _job(job_id)
+    page = _page(job, n)
+    text, was = payload.get("text"), payload.get("was")
+    if not isinstance(text, str) or len(text) > 2_000_000 or not isinstance(was, (str, type(None))):
+        raise HTTPException(status_code=400, detail="text must be a string")
+    if page.status == "pending" or page.busy:
+        raise HTTPException(status_code=409, detail="This page is still being read.")
     try:
-        # PNG raster + encode is CPU-bound; run it off the event loop. Use the
-        # SAME single-worker OCR executor so PyMuPDF rendering never runs
-        # concurrently with an OCR page render or another image render (fitz is
-        # not formally thread-safe even across separate Document objects).
-        from pipeline.jobs import _EXECUTOR
-        loop = asyncio.get_running_loop()
-        png = await loop.run_in_executor(
-            _EXECUTOR, manager.render_page_png, job_id, n, dpi
-        )
-    except (KeyError, IndexError, ValueError):
-        raise HTTPException(status_code=404, detail="page not found")
+        return manager.edit_page(job, n, text, was).to_dict()
+    except LookupError:
+        raise HTTPException(status_code=409, detail=(
+            "This page was changed somewhere else while you were editing. Copy your text, "
+            "press Cancel, and open the editor again."))
+
+
+@app.post("/api/jobs/{job_id}/pages/{n}/check")
+async def check_line(job_id: str, n: int, payload: dict = Body(...)):
+    """Confirm or correct one doubtful line: ``{"line", "was", "text"}``."""
+    job = _job(job_id)
+    page = _page(job, n)
+    line, was, text = payload.get("line"), payload.get("was"), payload.get("text")
+    if not isinstance(line, int) or not isinstance(was, str) or not isinstance(text, str) \
+            or len(text) > 20_000:
+        raise HTTPException(status_code=400, detail="line, was and text are required")
+    if page.busy:
+        raise HTTPException(status_code=409, detail="This page is being read again.")
+    try:
+        return manager.check_line(job, n, line, was, text).to_dict()
+    except LookupError as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@app.post("/api/jobs/{job_id}/pages/{n}/redo")
+async def redo_page(
+    job_id: str,
+    n: int,
+    method: str = Form("ocr"),
+    lang: str = Form(""),
+    online_key: str = Form(""),
+    online_model: str = Form(""),
+):
+    """Read one page again: ``auto`` (as at first), ``ocr`` (from its image),
+    ``online`` (Gemini) or ``handwriting``."""
+    job = _job(job_id)
+    page = _page(job, n)
+    if page.busy or job.status not in ("done", "cancelled", "error"):
+        raise HTTPException(status_code=409, detail="This page is still being read.")
+    if lang and lang not in LANGUAGES:
+        raise HTTPException(status_code=400, detail="Unknown language: {}".format(lang[:20]))
+    how = {
+        "auto": {},
+        "ocr": {"online": False, "handwriting": False, "force_ocr": True},
+        "online": {"online": True, "handwriting": False, "force_ocr": True},
+        "handwriting": {"online": False, "handwriting": True, "force_ocr": True},
+    }.get(method)
+    if how is None:
+        raise HTTPException(status_code=400, detail="Unknown method")
+    if method == "online":
+        key = online_key.strip() or job.online_key or _demo_key()
+        if not key:
+            raise HTTPException(status_code=400, detail=(
+                "Reading with Gemini needs a free API key from aistudio.google.com. "
+                "Add it under Settings, Handwriting."))
+        how.update(online_key=key, online_model=online_model.strip(), strict=True)
+    if method == "handwriting":
+        from pipeline.handwriting import is_available
+        if not is_available():
+            raise HTTPException(status_code=400, detail=_NO_HANDWRITING)
+    if lang:
+        how["lang"] = lang
+    try:
+        # Finish even if the browser goes away, so the page is never left "busy".
+        await asyncio.shield(_spawn(manager.redo_page(job, n, **how)))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc) or "Could not read this page.")
+    return page.to_dict()
+
+
+@app.post("/api/jobs/{job_id}/headers")
+async def set_headers(job_id: str, remove: str = Form(...)):
+    """Hide or show repeating headers and footers of a finished document."""
+    job = _job(job_id)
+    if job.status not in _FINISHED:
+        raise HTTPException(status_code=409, detail="This file is still being read.")
+    manager.set_headers(job, _parse_bool(remove))
+    return {"remove_headers": job.remove_headers,
+            "hidden": sum(p.hidden for p in job.pages)}
+
+
+_FINISHED = ("done", "cancelled", "error")
+
+
+@app.get("/api/jobs/{job_id}/pages/{n}/image")
+async def page_image(job_id: str, n: int, dpi: int = 150, box: str = ""):
+    """A page as PNG, or part of it with ``box=x0,y0,x1,y1`` (page fractions)."""
+    _page(_job(job_id), n)
+    dpi = max(36, min(600, dpi))
+    area = None
+    if box:
+        try:
+            area = [min(1.0, max(0.0, float(v))) for v in box.split(",")]
+        except ValueError:
+            area = []
+        if len(area) != 4 or not (area[0] < area[2] and area[1] < area[3]):
+            raise HTTPException(status_code=400, detail="box must be x0,y0,x1,y1")
+    try:
+        png = await _in_worker(manager.render_page_png, job_id, n, dpi, area)
     except Exception:
-        # A PyMuPDF render error (e.g. a page with a malformed embedded image
-        # raises fitz.FileDataError / RuntimeError) must not surface as a bare
-        # 500 - the frontend <img> onerror handles a non-image response.
         raise HTTPException(status_code=404, detail="could not render page")
-    return StreamingResponse(io.BytesIO(png), media_type="image/png")
+    return Response(png, media_type="image/png",
+                    headers={"Cache-Control": "no-store"})
+
+
+# ---------------------------------------------------------------------------
+# Export
+# ---------------------------------------------------------------------------
+_DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+_FORMATS = {
+    "txt": (export.to_txt, "text/plain; charset=utf-8"),
+    "md": (export.to_md, "text/markdown; charset=utf-8"),
+    "json": (export.to_json, "application/json"),
+    "docx": (export.build_docx, _DOCX),
+    "xlsx": (export.build_xlsx, _XLSX),
+}
+
+
+def _page_ranges(numbers) -> str:
+    """[2, 3, 4, 9] -> "pages 2-4, 9"."""
+    runs = []
+    for n in numbers:
+        if runs and n == runs[-1][1] + 1:
+            runs[-1][1] = n
+        else:
+            runs.append([n, n])
+    if not runs:
+        return ""
+    return ("pages " if len(numbers) > 1 else "page ") + ", ".join(
+        str(a) if a == b else "{}-{}".format(a, b) for a, b in runs)
+
+
+def _document(job) -> dict:
+    """A plain copy of a job, safe to hand to another thread."""
+    pages, missing = [], []
+    for p in job.pages:
+        if p.status == "pending" and job.status in _FINISHED:
+            missing.append(p.page)  # stopped before this page was reached
+            continue
+        pages.append({
+            "page": p.page, "status": p.status, "source": p.source,
+            "confidence": p.confidence, "error": p.error, "note": p.note,
+            "edited": p.edited, "text": p.text,
+            "lines": [{k: ln.get(k) for k in ("text", "confidence", "cells", "table")}
+                      for ln in p.lines or []],
+        })
+    return {"filename": job.filename, "status": job.status,
+            "total_pages": job.total_pages, "lang": job.lang,
+            "unread": _page_ranges(missing), "pages": pages}
+
+
+def _stem(name: str) -> str:
+    stem = re.sub(r"\.[A-Za-z0-9]{2,5}$", "", name or "")
+    stem = re.sub(r'[\x00-\x1f\\/:*?"<>|]+', " ", stem).strip(" .")
+    return stem[:120] or "document"
+
+
+def _download(data: bytes, name: str, media_type: str, extra=None) -> Response:
+    plain = name.encode("ascii", "ignore").decode().replace('"', "") or "download"
+    return Response(data, media_type=media_type, headers={
+        **(extra or {}),
+        "Content-Disposition": "attachment; filename=\"{}\"; filename*=UTF-8''{}".format(
+            plain, quote(name))})
+
+
+async def _searchable_pdf(job) -> bytes:
+    pages, replaced = {}, []
+    for p in job.pages:
+        if p.status != "done" or p.source in (None, "text", "blank"):
+            continue
+        # Text another program stored in a scan cannot be corrected in place. Once the
+        # user has changed something, the page becomes its own picture with new text.
+        anew = p.replaced or (p.over_scan and p.edited)
+        lines = []
+        # Hidden header lines are still printed on the page, so they stay findable.
+        for ln in p.raw_lines or []:
+            if ln.get("parts"):
+                lines += [(t, q) for t, q, own in ln["parts"] if anew or not own]
+            elif ln["text"].strip() and (anew or p.source in ("online", "typed") or ln.get("added")):
+                lines.append((ln["text"], None))
+        pages[p.page] = lines
+        if anew:
+            replaced.append(p.page)
+    pictures = await _in_worker(manager.page_pictures, job, replaced) if replaced else {}
+    try:
+        return await _in_pool(searchable.build, job.pdf_bytes, pages, pictures)
+    except Exception:
+        # Some damaged files can be read by one PDF library and not the other.
+        clean = await _in_worker(manager.resaved, job)
+        return await _in_pool(searchable.build, clean, pages, pictures)
+
+
+@app.post("/api/export")
+async def export_jobs(payload: dict = Body(...)):
+    """Download jobs as ``txt``, ``md``, ``json``, ``docx``, ``xlsx`` or
+    ``pdf`` (searchable). Body: ``{"format": ..., "jobs": [id, ...]}``."""
+    kind = payload.get("format")
+    ids = payload.get("jobs")
+    if not isinstance(ids, list) or not ids or not all(isinstance(i, str) for i in ids):
+        raise HTTPException(status_code=400, detail="jobs must be a list of job ids")
+    if not isinstance(kind, str) or (kind != "pdf" and kind not in _FORMATS):
+        raise HTTPException(status_code=400, detail="Unknown format")
+    jobs = [j for j in (manager.get(i) for i in ids) if j is not None]
+    if not jobs:
+        raise HTTPException(status_code=404, detail="job not found")
+    gone = {"X-Missing-Files": str(len(ids) - len(jobs))}
+    name = _stem(jobs[0].filename) if len(jobs) == 1 else "extraction"
+
+    if kind == "pdf":
+        try:
+            files = [(_stem(j.filename) + " (searchable).pdf", await _searchable_pdf(j))
+                     for j in jobs]
+        except Exception:
+            raise HTTPException(status_code=422, detail=(
+                "This PDF is too damaged to save as a searchable copy. The other "
+                "formats still work."))
+        if len(files) == 1:
+            return _download(files[0][1], files[0][0], "application/pdf", gone)
+        buf, used = io.BytesIO(), set()
+        with zipfile.ZipFile(buf, "w") as z:
+            for i, (fname, data) in enumerate(files, 1):
+                if fname in used:
+                    fname = "{} {}".format(i, fname)
+                used.add(fname)
+                z.writestr(fname, data)
+        return _download(buf.getvalue(), "searchable PDFs.zip", "application/zip", gone)
+
+    build, media_type = _FORMATS[kind]
+    documents = [_document(j) for j in jobs]
+    try:
+        data = await _in_pool(build, documents)
+    except export.NothingToExport as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    except Exception:
+        raise HTTPException(status_code=500, detail="Could not create the file.")
+    return _download(data, "{}.{}".format(name, kind), media_type, gone)
 
 
 # ---------------------------------------------------------------------------
 # Knowledge graph (opt-in, online) - build a per-document graph from the
 # already-extracted text, then answer queries with hybrid semantic + graph-
-# traversal retrieval. These endpoints touch NO fitz/PaddleOCR, so they run on
+# traversal retrieval. These endpoints touch no PDF and no OCR, so they run on
 # the DEFAULT thread pool (run_in_executor(None, ...)) - putting them on the
 # single OCR worker would needlessly serialize them behind live extraction.
 # ---------------------------------------------------------------------------
@@ -398,7 +572,7 @@ def _resolve_kg_key(explicit: str, job) -> str:
     return (
         (explicit or "").strip()
         or (getattr(job, "online_key", "") or "").strip()
-        or os.environ.get("DEMO_GEMINI_KEY", "").strip()
+        or _demo_key()
     )
 
 
@@ -411,9 +585,7 @@ async def graph_build(
     max_pages: str = Form(""),
 ):
     """Build a knowledge graph from a finished job's extracted text."""
-    job = manager.get(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="job not found")
+    job = _job(job_id)
     if job.status not in ("done", "error"):
         raise HTTPException(
             status_code=409,
@@ -513,9 +685,7 @@ async def graph_query(
     hops: int = Form(2),
 ):
     """Answer a query against a built graph: ranked entities + supporting paths."""
-    job = manager.get(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="job not found")
+    job = _job(job_id)
     graph = job.knowledge_graph
     if graph is None:
         raise HTTPException(
@@ -551,9 +721,7 @@ async def graph_get(job_id: str, full: bool = False):
     Default: compact node/edge lists for the canvas visualization (capped).
     ``?full=1``: the complete entities + triples + provenance for .json export.
     """
-    job = manager.get(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="job not found")
+    job = _job(job_id)
     graph = job.knowledge_graph
     if graph is None:
         return {

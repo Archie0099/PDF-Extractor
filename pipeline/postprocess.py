@@ -15,8 +15,8 @@ Safety properties (each guards a real failure mode found in review):
     is never collapsed and stripped.
   * A line must recur on a strong majority of pages (default 70%), so a real
     heading that merely repeats on a couple of pages of a short doc is kept.
-  * A page is never reduced to nothing: if every candidate line would be
-    stripped, the page is left untouched.
+  * Never more than half of a page is removed (or two lines out of three on a page
+    that has no more): if that much repeats, it is the content.
   * No-ops entirely on documents with fewer than ``min_pages`` pages.
 """
 
@@ -26,8 +26,12 @@ from collections import Counter
 
 _DIGITS = re.compile(r"\d+")
 _WS = re.compile(r"\s+")
-# Words that commonly accompany a page number ("Page 1 of 10", "pg. 3").
-_PAGEWORDS = re.compile(r"\b(?:page|pg|p|of|no)\b")
+# Words that commonly accompany a page number ("Page 1 of 10", "pg. 3"). "No." is
+# deliberately NOT one of them: "No. 4521" at the top of a receipt or invoice is
+# that document's own number, and treating it as a page number deleted it.
+_PAGEWORDS = re.compile(r"\b(?:page|pg|p|of)\b")
+# Words that leave no doubt. "p 12" and "3 of 12" still have to count upwards.
+_SURE_PAGEWORDS = re.compile(r"\b(?:page|pg)\b")
 
 
 def _key(line: str) -> str:
@@ -54,24 +58,22 @@ def _key(line: str) -> str:
     return base
 
 
-def _bare_int(line: str):
-    """Return the integer value if ``line`` is a BARE page-number-like integer.
+def _page_value(line: str):
+    """The number in a line that *might* be a page number but could be data.
 
-    "Bare" = a single digit group, NO page-word, and nothing but that integer
-    plus surrounding punctuation/whitespace - so "5", "4521", "- 12 -" qualify,
-    but "Page 5" (page-word), "Section 3 intro" (letters) and "1,234.56"
-    (multi-group) do not. Returns ``None`` otherwise. These bare lines are the
-    only ones whose page-number collapse can erase real per-page DATA, so they
-    get the sequentiality guard below; page-word page numbers are always trusted.
+    Covers a bare integer ("5", "- 12 -") and the weak forms "p 5" and "5 of 12".
+    Returns ``None`` when the line says "page" outright (always trusted) or is not
+    a lone number at all.
     """
     base = _WS.sub(" ", line.strip().lower()).strip()
-    if _PAGEWORDS.search(base):
+    if _SURE_PAGEWORDS.search(base):
         return None
     groups = _DIGITS.findall(base)
-    if len(groups) != 1:
+    weak = bool(_PAGEWORDS.search(base))
+    if not groups or (len(groups) != 1 and not weak):
         return None
-    probe = re.sub(r"[^\w\s]", "", base)
-    if _DIGITS.sub("", probe).strip() != "":  # has letters -> not a bare integer
+    probe = re.sub(r"[^\w\s]", "", _PAGEWORDS.sub(" ", base))
+    if _DIGITS.sub("", probe).strip() != "":  # other words -> not a page number
         return None
     try:
         return int(groups[0])
@@ -80,45 +82,29 @@ def _bare_int(line: str):
 
 
 def _looks_like_page_numbers(values) -> bool:
-    """Do these per-page integer values look like running page numbers?
+    """Do these ``(page_index, number)`` pairs count upwards with the pages?
 
-    ``values`` is ``None`` for a non-bare-integer key (a page-word page number or
-    a verbatim text header) - those are trusted and kept. For a BARE-integer band
-    the values are treated as page numbers ONLY when they are non-decreasing
-    across pages and span a small range (~ the page count). Arbitrary per-page
-    data (IDs, measurements, amounts) is neither, so it is preserved rather than
-    stripped from every page.
+    ``None`` means the key was not numeric (a constant header, or "Page N"), which
+    is trusted. Otherwise the numbers must climb one per page, allowing for a few
+    missing or misread ones. Measurements, amounts, IDs and years do not, so they
+    are kept.
     """
-    if not values:            # None (not a bare-int key) or empty -> keep as-is
+    if not values:
         return True
-    if len(values) < 2:       # too little signal -> fall back to collapsing
+    if len(values) < 2:
+        return False
+    nums = [v for _, v in values]
+    if min(nums) >= 1900 and max(nums) <= 2100:  # a year heading each page
+        return False
+    # Page numbers start near one. "4521, 4522, 4523" counts up just as nicely, but
+    # those are receipts.
+    if min(v - i for i, v in values) > 60:
+        return False
+    offsets = Counter(v - i for i, v in values)
+    if offsets.most_common(1)[0][1] >= 0.7 * len(values):
         return True
-    non_decreasing = all(values[i] <= values[i + 1] for i in range(len(values) - 1))
-    return non_decreasing and (max(values) - min(values)) <= 2 * len(values)
-
-
-def realign_line_confidences(cleaned_text, orig_lines):
-    """Map a stripped page's surviving lines back to their confidences.
-
-    Stripping only REMOVES whole lines (it never edits or reorders the survivors),
-    so a two-pointer walk over the original per-line list recovers each surviving
-    line's confidence. Returns a new ``[{text, confidence}]`` list aligned to
-    ``cleaned_text`` (lines that can't be matched get ``confidence=None``), or
-    ``None`` if there were no original lines.
-    """
-    if not orig_lines:
-        return None
-    cleaned = (cleaned_text or "").split("\n")
-    out, oi = [], 0
-    for cl in cleaned:
-        while oi < len(orig_lines) and (orig_lines[oi].get("text", "") != cl):
-            oi += 1
-        if oi < len(orig_lines):
-            out.append(orig_lines[oi])
-            oi += 1
-        else:
-            out.append({"text": cl, "confidence": None})
-    return out
+    rising = all(a < b for a, b in zip(nums, nums[1:]))
+    return rising and (nums[-1] - nums[0]) <= 2 * len(nums)
 
 
 def _bands(nonblank, band):
@@ -158,11 +144,8 @@ def strip_running_headers_footers(
     return_kept : bool
         If True, return ``(cleaned_texts, kept_indices)`` where
         ``kept_indices[p]`` is the list of ORIGINAL line indices (into
-        ``page_texts[p].split("\\n")``) that survived on page ``p``. This lets a
-        caller realign per-line metadata (OCR confidences) to the EXACT
-        surviving line - re-deriving the mapping by text equality misbinds
-        identical-text duplicate lines. Default False keeps the legacy
-        list-of-strings return.
+        ``page_texts[p].split("\\n")``) that survived on page ``p``, so a caller
+        can keep what belongs to each line (confidence, position, table cells).
     """
     n = len(page_texts)
 
@@ -180,32 +163,29 @@ def strip_running_headers_footers(
         pages_lines.append((lines, nonblank))
 
     top_counter, bot_counter = Counter(), Counter()
-    top_vals, bot_vals = {}, {}  # bare-integer key -> per-page int values (page order)
+    top_vals, bot_vals = {}, {}  # numeric key -> [(page index, value)]
 
-    def _tally(indices, lines, counter, vals):
+    def _tally(page_index, indices, lines, counter, vals):
         seen = {}
         for i in indices:
             k = _key(lines[i])
             if k and k not in seen:
-                seen[k] = _bare_int(lines[i])
+                seen[k] = _page_value(lines[i])
         for k, v in seen.items():
             counter[k] += 1
             if v is not None:
-                vals.setdefault(k, []).append(v)
+                vals.setdefault(k, []).append((page_index, v))
 
-    for lines, nonblank in pages_lines:
+    for index, (lines, nonblank) in enumerate(pages_lines):
         top, bot = _bands(nonblank, band)
-        _tally(top, lines, top_counter, top_vals)
-        _tally(bot, lines, bot_counter, bot_vals)
+        _tally(index, top, lines, top_counter, top_vals)
+        _tally(index, bot, lines, bot_counter, bot_vals)
 
     thresh = max(2, math.ceil(min_frac * n))
     running_top = {k for k, c in top_counter.items() if c >= thresh}
     running_bot = {k for k, c in bot_counter.items() if c >= thresh}
-    # Value-aware page-number guard: a running key formed from BARE integers is
-    # only treated as a running page number when its per-page values look like
-    # page numbers (see _looks_like_page_numbers). This keeps genuine page
-    # numbers (1,2,3,…) stripped while PRESERVING distinct per-page numeric DATA
-    # (IDs, measurements, amounts) that merely recurs in a top/bottom band.
+    # Numbers are only treated as page numbers when they count up with the pages
+    # (see _looks_like_page_numbers); other per-page numbers are data and stay.
     running_top = {k for k in running_top if _looks_like_page_numbers(top_vals.get(k))}
     running_bot = {k for k in running_bot if _looks_like_page_numbers(bot_vals.get(k))}
     if not running_top and not running_bot:
@@ -222,8 +202,10 @@ def strip_running_headers_footers(
         for i in bot:
             if _key(lines[i]) in running_bot:
                 strip_idx.add(i)
-        # Never reduce a page to nothing - if everything would go, keep it as-is.
-        if nonblank and set(nonblank).issubset(strip_idx):
+        # A header is a small part of a page. If most of the page repeats (a pile of
+        # receipts, a form), the repeated lines ARE the content: keep them all.
+        most = 0.5 if len(nonblank) >= 5 else 0.7
+        if nonblank and len(strip_idx) > most * len(nonblank):
             out.append("\n".join(lines).strip("\n"))
             kept_all.append(list(range(len(lines))))  # nothing actually removed
             continue

@@ -1,31 +1,20 @@
-"""Local handwriting OCR using HuggingFace VisionEncoderDecoder models (offline, free).
+"""Optional offline handwriting reader (TrOCR, through HuggingFace transformers).
 
-PaddleOCR's printed-text recogniser is weak on handwriting. This module pairs
-PaddleOCR's *detector* (to find text-line boxes) with a TrOCR-family handwriting
-*recogniser* (a local HuggingFace transformers model) to read each line.
+The normal reader is made for print. On two real pages of cursive it got 82% of
+the characters right but only 56% of the words; this model got 72% and 73%. So it
+gives more readable notes and is less faithful letter by letter. Gemini is far
+better than either.
 
-The recogniser is selected by language + an optional 'large' quality flag:
-
-  en  (default) -> microsoft/trocr-base-handwritten     (English, fast-ish)
-  en  + large   -> microsoft/trocr-large-handwritten    (English, slower, more accurate)
-  hi  (Hindi)   -> sabaridsnfuji/Hindi_Offline_Handwritten_OCR (Hindi, EXPERIMENTAL)
-  ne  (Nepali / generic Devanagari) -> aayushpuri01/TrOCR-Devanagari
-
-It is OPTIONAL and heavy: it needs ``transformers`` + ``torch`` installed and a
-one-time model download (hundreds of MB). It is slow on CPU and opt-in per
-document. If the deps/model are missing it raises a clear, actionable error
-instead of crashing, and unknown languages fall back to the English model.
-
-Backward compatibility: ``lang='en'`` + ``large=False`` (the defaults, and the
-module-level ``hw_engine`` singleton) behave byte-for-byte like the original
-single-model implementation.
+It is heavy: about 1 GB of extra packages, a model download of a few hundred MB,
+and one to several minutes a page. It is only offered when the packages from
+``requirements-handwriting.txt`` are installed. Finding the lines, turning the
+page and layout are done by the normal engine; this module only reads line images.
 """
 
 import os
 import threading
 
 import cv2
-import numpy as np
 
 # ----------------------------------------------------------------------------
 # Model registry. Each entry describes one recogniser.
@@ -77,9 +66,6 @@ _MODELS = {
 # Default fallback when a requested language has no handwriting model.
 _DEFAULT_KEY = "en"
 
-# Backwards-compat constant some callers/tests may import.
-MODEL_NAME = _MODELS[_DEFAULT_KEY]["id"]
-
 
 def _resolve_key(lang: str, large: bool) -> str:
     """Map a (lang, large) request to a registry key, falling back to English.
@@ -99,29 +85,17 @@ def _resolve_key(lang: str, large: bool) -> str:
 
 
 def is_available() -> bool:
-    """True if the optional handwriting dependencies are importable."""
+    """True if the optional handwriting packages are installed.
+
+    Only looks for them. Importing torch just to answer this cost several seconds
+    and a few hundred megabytes every time the page was opened.
+    """
+    from importlib.util import find_spec
+
     try:
-        import torch  # noqa: F401
-        import transformers  # noqa: F401
-        return True
+        return find_spec("torch") is not None and find_spec("transformers") is not None
     except Exception:
         return False
-
-
-def _dist(a, b) -> float:
-    return float(np.hypot(a[0] - b[0], a[1] - b[1]))
-
-
-def _crop_quad(img: np.ndarray, box) -> np.ndarray:
-    """Perspective-warp a 4-point text box to an upright rectangle crop."""
-    pts = np.array(box, dtype="float32")
-    w = int(max(_dist(pts[0], pts[1]), _dist(pts[2], pts[3])))
-    h = int(max(_dist(pts[1], pts[2]), _dist(pts[3], pts[0])))
-    w = max(w, 1)
-    h = max(h, 1)
-    dst = np.array([[0, 0], [w, 0], [w, h], [0, h]], dtype="float32")
-    matrix = cv2.getPerspectiveTransform(pts, dst)
-    return cv2.warpPerspective(img, matrix, (w, h))
 
 
 class HandwritingEngine:
@@ -224,7 +198,7 @@ class HandwritingEngine:
                     )
                 ) from exc
 
-    def _recognize(self, crop_bgr: np.ndarray) -> str:
+    def _recognize(self, crop_bgr) -> str:
         import torch
         from PIL import Image
 
@@ -241,61 +215,16 @@ class HandwritingEngine:
             generated, skip_special_tokens=True
         )[0]
 
-    def ocr_text(self, img_bgr: np.ndarray, boxes: list) -> str:
-        """Recognize handwriting in ``img_bgr`` given detected line ``boxes``.
-
-        Boxes are ordered into reading order (top-to-bottom, left-to-right),
-        each cropped and passed through the recogniser, joined by newlines.
-        """
+    def read_crops(self, crops: list) -> list:
+        """The text of each line image, in order ("" where nothing was read)."""
         self._ensure()
-        if not boxes:
-            return ""
-
-        items = []
-        for box in boxes:
-            # Skip any malformed box (not a 4-point quad) so a single bad
-            # detection can't abort the whole page's handwriting OCR.
-            if not box or len(box) != 4:
-                continue
+        out = []
+        for crop in crops:
             try:
-                ys = [p[1] for p in box]
-                xs = [p[0] for p in box]
-            except (TypeError, IndexError):
-                continue
-            items.append({
-                "box": box,
-                "cy": sum(ys) / len(ys),
-                "cx": sum(xs) / len(xs),
-                "h": max(ys) - min(ys),
-            })
-        if not items:
-            return ""
-        heights = [it["h"] for it in items if it["h"] > 0]
-        tol = max((float(np.median(heights)) if heights else 12.0) * 0.6, 8.0)
-        items.sort(key=lambda it: (it["cy"], it["cx"]))
-
-        rows = [[items[0]]]
-        cy = items[0]["cy"]
-        for it in items[1:]:
-            if abs(it["cy"] - cy) <= tol:
-                rows[-1].append(it)
-            else:
-                rows.append([it])
-                cy = it["cy"]
-
-        lines = []
-        for row in rows:
-            for it in sorted(row, key=lambda x: x["cx"]):
-                try:
-                    crop = _crop_quad(img_bgr, it["box"])
-                    if crop.size == 0:
-                        continue
-                    text = self._recognize(crop).strip()
-                except Exception:
-                    text = ""
-                if text:
-                    lines.append(text)
-        return "\n".join(lines)
+                out.append(self._recognize(crop).strip() if crop.size else "")
+            except Exception:  # one odd line must not cost the page
+                out.append("")
+        return out
 
 
 # ----------------------------------------------------------------------------
@@ -318,8 +247,3 @@ def get_engine(lang: str = "en", large: bool = False) -> "HandwritingEngine":
             eng = HandwritingEngine(key)
             _engines[key] = eng
         return eng
-
-
-# Backwards-compatible module-level singleton (English base), so existing
-# `from pipeline.handwriting import hw_engine` callers keep working unchanged.
-hw_engine = get_engine("en", large=False)

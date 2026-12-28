@@ -1,251 +1,693 @@
-"""PaddleOCR engine wrapper.
+"""Local OCR engine: PP-OCRv6 on ONNX Runtime (CPU).
 
-Caches one PaddleOCR instance per ``(lang, use_angle_cls)`` key and reuses it.
-All OCR predict calls are serialized with a threading.Lock because PaddleOCR's
-predictors are not safe to call concurrently from multiple threads.
+One page goes through four steps:
 
-Targets the PaddleOCR 2.7.3 API:
-    PaddleOCR(use_angle_cls=<bool>, lang=<code>, show_log=False)
-    result = instance.ocr(img_bgr, cls=use_angle_cls)
+  1. DETECT text lines. Each comes back as a four-point box that may be tilted.
+  2. TURN the page upright if it was scanned sideways or upside down.
+  3. RECOGNISE each line from a crop straightened along its own box.
+  4. MEASURE the remaining tilt from the boxes, so the layout step can order
+     lines correctly.
 
-Result structure (PaddleOCR 2.7.x):
-    [
-        [
-            [box, (text, conf)],
-            ...
-        ]
-    ]
-where ``result[0]`` may be ``None`` when no text is detected.
+The page pixels are never rotated by a small angle: straightening each crop
+individually keeps the glyphs sharp and cannot push text off the page edge.
+
+The models for English and the other Latin-script languages (plus Chinese and
+Japanese) come with the app or inside the ``rapidocr`` package, so they work
+offline from the first run. Other scripts download one small recognition model
+(about 10 MB) the first time they are used.
+
+Choices below that look odd were measured, not guessed:
+  * The TINY detector finds the same lines as the bigger one in a quarter of the
+    time. The tiny RECOGNISER is less accurate, so only fast mode uses it.
+  * Lines are read one per thread, one thread per physical core. The library's
+    default (batches of six on every logical core) took twice as long and three
+    times the CPU for identical text.
+  * No contrast boost, denoising, sharpening or black-and-white step: none of
+    them changed the result, and denoising was the slowest part of a page.
 """
 
+import os
+import re
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
 
+import cv2
 import numpy as np
+
+# ---------------------------------------------------------------------------
+# Languages: code -> (label, recognition model). None = the bundled model.
+# ---------------------------------------------------------------------------
+LANGUAGES = {
+    "en": ("English", None),
+    "latin": ("French, German, Spanish and other Latin-script", None),
+    "hi": ("Hindi, Marathi, Nepali (Devanagari)", "devanagari"),
+    "ta": ("Tamil", "ta"),
+    "te": ("Telugu", "te"),
+    "ar": ("Arabic, Urdu, Persian", "arabic"),
+    "ru": ("Russian and other Cyrillic", "cyrillic"),
+    "el": ("Greek", "el"),
+    "th": ("Thai", "th"),
+    "ko": ("Korean", "korean"),
+    "zh": ("Chinese", None),
+    "ja": ("Japanese", None),
+}
+DEFAULT_LANG = "en"
+
+# Longest side the detector sees. Bigger finds smaller print but costs time in
+# proportion to the area.
+DET_SIDE_MAX = 1536
+DET_SIDE_FAST = 1280
+
+_MODELS = Path(__file__).resolve().parent.parent / "models"
+_TINY_DET = _MODELS / "PP-OCRv6_det_tiny.onnx"
+_TINY_REC = _MODELS / "PP-OCRv6_rec_tiny.onnx"
+
+# Lines the recogniser is less sure about than this are noise (specks, rules).
+MIN_SCORE = 0.5
+# ... except for a box that is plainly a whole line of print.
+MIN_WIDE = 0.25
+
+# Longer pictures than this (a scrolling screenshot) are looked at in pieces.
+_LONG = 2.4
+
+# A detected box this much taller than wide is a line of text on its side.
+_TALL = 1.5
+
+# Full-width punctuation the multilingual model sometimes emits in Latin text.
+_FULLWIDTH = {c: chr(c - 0xFEE0) for c in range(0xFF01, 0xFF5F)}
+_FULLWIDTH.update({0x3000: " ", 0x3002: ".", 0x3001: ",", 0x2236: ":"})
+
+
+_NUMBER_WITH_O = re.compile(r"(?<![^\s(\[])[\doO.,:/\-]*\d[\doO.,:/\-]*(?![^\s)\];%])")
+
+
+_DATE_OR_TIME = re.compile(r"[oO]\d(?:[/.\-]\d{1,2}[/.\-]\d{2,4}|:\d\d(?::\d\d)?)[.,]?")
+
+
+_AMOUNT = re.compile(r"\d{1,3}(?:,[\dO]{2,3})+(?:\.[\dO]{1,2})?[.,]?")
+
+
+def fix_zeros(text: str) -> str:
+    """Turn the letter o into a zero inside plain numbers, dates and phone numbers.
+
+    Old-style numerals have a zero that looks just like a small o ("14/o8/2025").
+    Only whole tokens made of digits and separators are touched, and only with two
+    digits or more, so codes such as "O2", "2023B3O7H" or "o-ring" stay as read. A
+    capital O that comes first is a letter in "O365" and "Flat 35/O"; it is a zero
+    only where the rest leaves no doubt: an amount, a date, a time, a long number.
+    """
+    def fix(m):
+        t = m.group(0)
+        if not ("o" in t or "O" in t):
+            return t
+        if _AMOUNT.fullmatch(t):  # "1,OOO"
+            return t.replace("O", "0")
+        digits = sum(c.isdigit() for c in t)
+        if digits < 2:
+            return t
+        t = t.replace("o", "0")
+        if digits >= 9 or _DATE_OR_TIME.fullmatch(t):
+            return t.replace("O", "0")
+        out, number = "", False   # number: a digit came before in this group
+        for i, c in enumerate(t):
+            if c == "O":
+                sep = t[i - 1:i]
+                lead = i == 0 and t[1:2] in (".", ",") and t[2:3].isdigit()
+                in_date = sep == "/" and t[i + 1:i + 2].isdigit() and out[-2:-1].isdigit()
+                if number or lead or in_date or (sep in (".", ",", ":") and out[-2:-1].isdigit()):
+                    c = "0"
+            number = c.isdigit()
+            out += c
+        return out
+
+    return _NUMBER_WITH_O.sub(fix, text)
+
+
+# The full reader does not always know the rupee sign and puts a Chinese character, a
+# yen or a euro there. Characters are written as code points on purpose.
+_ODD_SIGN = re.compile("(?<!\\S)([{}-{}{}-{}{}{}]|[{}{}{}])\\s?(?=(\\d[\\d,]*(?:\\.\\d+)?)(?!\\S))".format(
+    *map(chr, (0x2E80, 0x9FFF, 0xF900, 0xFAFF, 0x2260, 0x7B, 0xA5, 0xFFE5, 0x20AC))))
+_LAKHS = re.compile(r"\d{1,2}(?:,\d\d)+,\d{3}(?:\.\d+)?")
+
+
+def fix_rupee(text: str) -> str:
+    """Put a rupee sign where a character that cannot belong there was read before an
+    amount. Yen and euro are only doubted if the amount is grouped in lakhs."""
+    def fix(m):
+        foreign = ord(m[1]) >= 0x2E80 and ord(m[1]) != 0xFFE5
+        if ord(m[1]) in (0x2260, 0x7B):  # an "unequal" sign, an opening brace
+            foreign = "," in m[2]
+        return chr(0x20B9) if foreign or _LAKHS.fullmatch(m[2]) else m[0]
+
+    return _ODD_SIGN.sub(fix, text)
+
+
+# "358,62,565": no way of writing amounts puts three figures before groups of two.
+_ODD_GROUPS = re.compile(r"(?<![\d.,])\d{3,}(?:,\d\d)+,\d{3}(?![\d,])")
+
+
+def is_odd_amount(text: str) -> bool:
+    """An amount grouped in a way that does not exist: something was misread."""
+    return bool(_ODD_GROUPS.search(text))
+
+
+# On an English page this is an icon, not writing.
+_ONLY_CJK = re.compile("[{}-{}{}-{}\\s]+".format(*map(chr, (0x2E80, 0x9FFF, 0xF900, 0xFAFF))))
+
+# A dashed line. One dash, or three close together, are left alone: they stand for "nil".
+_ONLY_DASHES = re.compile("(?:[-_{}]\\s*)+".format("".join(map(chr, (0x4E00, 0x30FC, 0x2013, 0x2014)))))
+
+# The small reader takes a rupee sign for a digit: "384,743" for 84,743. Of 2,160
+# amounts, 297 got a 3 in front, 17 a 7 and one a 2. The full reader never did that.
+_MAYBE_RUPEE = re.compile(r"(?<![\d.,/:\-])[237][\d,]{2}")
+
+_RUN_TOGETHER = re.compile(r"(?<!\S)(?:\d[\d,]*\.\d\d){2,}(?!\S)")
+
+
+def part_amounts(text: str) -> str:
+    """Put the space back between amounts of neighbouring columns that were read as one:
+    "12,54,378.0019,02,574.00". With a comma in it, that cannot be a single number."""
+    def fix(m):
+        t = m.group(0)
+        return " ".join(re.findall(r"\d[\d,]*\.\d\d", t)) if "," in t else t
+
+    return _RUN_TOGETHER.sub(fix, text)
+
+
+@dataclass
+class OCRLine:
+    """One recognised line. ``box`` is four (x, y) corners in the INPUT image."""
+
+    text: str
+    confidence: float
+    box: np.ndarray
+    # Axis-aligned position after turning the page upright and removing tilt.
+    rect: tuple = (0.0, 0.0, 0.0, 0.0)
+    # The line runs up or down a page that is otherwise upright (a chart's label).
+    sideways: bool = False
+
+
+@dataclass
+class OCRPage:
+    lines: list = field(default_factory=list)
+    rotation: int = 0      # degrees clockwise the page was turned (0/90/180/270)
+    skew: float = 0.0      # remaining tilt in degrees
+    width: float = 0.0     # size of the upright page, in input pixels
+    height: float = 0.0
+
+
+def supported(lang: str) -> bool:
+    return lang in LANGUAGES
+
+
+def _cores() -> int:
+    """Physical cores, near enough. Hyper-threads only add contention here."""
+    logical = os.cpu_count() or 2
+    return max(1, min(8, logical // 2 if logical > 2 else logical))
+
+
+def _crop(img: np.ndarray, quad: np.ndarray) -> np.ndarray:
+    """Straighten one text line out of the page."""
+    p = quad.astype(np.float32)
+    w = int(round(max(np.linalg.norm(p[0] - p[1]), np.linalg.norm(p[2] - p[3]))))
+    h = int(round(max(np.linalg.norm(p[0] - p[3]), np.linalg.norm(p[1] - p[2]))))
+    w, h = max(w, 2), max(h, 2)
+    # Work only on the part of the page around the line: warping from a small
+    # patch is much cheaper than from a full-resolution page.
+    x0, y0 = np.floor(p.min(axis=0)).astype(int) - 2
+    x1, y1 = np.ceil(p.max(axis=0)).astype(int) + 3
+    x0, y0 = max(0, x0), max(0, y0)
+    x1, y1 = min(img.shape[1], x1), min(img.shape[0], y1)
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return np.full((h, w, 3), 255, np.uint8)
+    dst = np.array([[0, 0], [w, 0], [w, h], [0, h]], np.float32)
+    m = cv2.getPerspectiveTransform(p - np.array([x0, y0], np.float32), dst)
+    return cv2.warpPerspective(
+        img[y0:y1, x0:x1], m, (w, h),
+        flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE,
+    )
+
+
+def _stacked(crop: np.ndarray) -> list:
+    """``[(start, end, shape), ...]`` of the entries of a tall box, if it plainly holds
+    several: much alike in height and well apart. Start and end are shares of its
+    height, ``shape`` is height by width of the print. Else an empty list."""
+    grey = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY).astype(np.int16)
+    if np.ptp(grey) < 40:
+        return []
+    marks = np.abs(grey - np.median(grey)) > 0.4 * np.ptp(grey)
+    ink = marks.any(axis=1)
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], ink.astype(np.int8), [0]])))
+    parts = []
+    for a, b in zip(edges[::2], edges[1::2]):
+        if parts and a - parts[-1][1] < 0.12 * crop.shape[1]:
+            parts[-1][1] = b  # the dot of an i, a broken stroke
+        else:
+            parts.append([a, b])
+    # The edge of the box may cut through a neighbour above or below.
+    most = max((b - a for a, b in parts), default=0)
+    parts = [(a, b) for a, b in parts
+             if b - a >= 0.6 * most or (a > 0 and b < crop.shape[0])]
+    if len(parts) < 2:
+        return []
+    tall = [b - a for a, b in parts]
+    gaps = [n[0] - p[1] for p, n in zip(parts, parts[1:])]
+    if min(tall) < 0.6 * max(tall) or min(gaps) < 0.4 * max(tall) or max(tall) < 0.3 * crop.shape[1]:
+        return []
+    room, h = 0.25 * min(gaps), crop.shape[0]
+    shapes = [(b - a) / max(1, np.ptp(np.flatnonzero(marks[a:b].any(axis=0))) + 1) for a, b in parts]
+    return [(max(0.0, a - room) / h, min(h, b + room) / h, s) for (a, b), s in zip(parts, shapes)]
+
+
+def _turn_points(pts: np.ndarray, turn: int, w: int, h: int) -> np.ndarray:
+    """Where points of a ``w`` x ``h`` image land after the image is turned
+    ``turn`` degrees clockwise."""
+    x, y = pts[..., 0], pts[..., 1]
+    if turn == 90:
+        return np.stack([h - y, x], axis=-1)
+    if turn == 180:
+        return np.stack([w - x, h - y], axis=-1)
+    if turn == 270:
+        return np.stack([y, w - x], axis=-1)
+    return pts
+
+
+def _side_lengths(quads: np.ndarray):
+    w = np.linalg.norm(quads[:, 1] - quads[:, 0], axis=1)
+    h = np.linalg.norm(quads[:, 3] - quads[:, 0], axis=1)
+    return np.maximum(w, 1e-3), np.maximum(h, 1e-3)
+
+
+def _same_line(p, q, axis) -> bool:
+    """Do two boxes lie one behind the other, looking along ``axis``?"""
+    a, b = p[:, 1 - axis], q[:, 1 - axis]
+    # Where they meet, so that a tilted line still counts as one.
+    if axis == 0:
+        a, b = np.array([p[1], p[2]])[:, 1], np.array([q[0], q[3]])[:, 1]
+    else:
+        a, b = np.array([p[2], p[3]])[:, 0], np.array([q[0], q[1]])[:, 0]
+    both = min(a.max(), b.max()) - max(a.min(), b.min())
+    return both > 0.5 * max(1.0, min(a.max() - a.min(), b.max() - b.min()))
+
+
+def _merge_overlap(old, new, axis, lo, hi):
+    """Merge what was found in two overlapping pieces, ``lo`` to ``hi`` being the part
+    they share: drop the worse copy of lines found twice, and put a line together
+    that runs on from one piece into the next.
+
+    Compares the boxes as they lie. The upright rectangles around two neighbouring
+    lines overlap as soon as the page is tilted, and whole lines were lost to that.
+    """
+    keep_old, keep_new = np.ones(len(old), bool), np.ones(len(new), bool)
+    old, new = np.asarray(old, np.float32), np.asarray(new, np.float32)
+    area_old = [cv2.contourArea(p) for p in old]
+    for j, q in enumerate(new):
+        # Cut off by the edge of its piece? Then its first half was cut there too.
+        thick = min(np.linalg.norm(q[1] - q[0]), np.linalg.norm(q[3] - q[0]))
+        if q[:, axis].min() < lo + 0.6 * thick:
+            for i, p in enumerate(old):
+                if keep_old[i] and p[:, axis].max() > hi - 0.6 * thick and \
+                        p[:, axis].min() < lo and _same_line(p, q, axis):
+                    # Corners run top left, top right, bottom right, bottom left.
+                    q = new[j] = np.stack([p[0], q[1], q[2], p[3]] if axis == 0 else
+                                          [p[0], p[1], q[2], q[3]])
+                    keep_old[i] = False
+        if q[:, axis].min() > hi + 2:
+            continue
+        area = cv2.contourArea(q)
+        for i, p in enumerate(old):
+            if not keep_old[i] or (p.min(axis=0) > q.max(axis=0)).any() \
+                    or (q.min(axis=0) > p.max(axis=0)).any():
+                continue
+            if cv2.intersectConvexConvex(p, q)[0] > 0.3 * min(area, area_old[i]):
+                if area_old[i] >= area:
+                    keep_new[j] = False
+                    break
+                keep_old[i] = False
+    return old[keep_old], new[keep_new]
+
+
+def measure_skew(quads: np.ndarray) -> float:
+    """Tilt in degrees, measured from the detected lines themselves, so page shape and
+    white space cannot influence it.
+
+    The angle of a long line is a good first guess. That of a short box is not: it
+    comes in steps of a degree or so, and a table of short entries was "straightened"
+    until its amounts stood on the wrong rows. So the guess is corrected by the angle
+    at which the middles of the boxes fall into rows across the page.
+    """
+    if len(quads) == 0:
+        return 0.0
+    w, h = _side_lengths(quads)
+    good = w > 4 * h
+    guess = 0.0
+    if good.any():
+        q, wide = quads[good], w[good]
+        v = (q[:, 1] - q[:, 0]) + (q[:, 2] - q[:, 3])
+        ang = np.degrees(np.arctan2(v[:, 1], v[:, 0]))
+        order = np.argsort(ang)
+        cum = np.cumsum(wide[order])
+        guess = float(ang[order][np.searchsorted(cum, cum[-1] / 2.0)])
+        if abs(guess) > 30:
+            return 0.0
+
+    # How far off can it be? One pixel at the end of a box, judged by the longest few.
+    ratio = float(np.median(np.sort(w / h)[::-1][:5]))
+    reach = min(2.6, 9.7 / ratio + 0.2) if ratio < 20 else 0.3
+    flat = np.flatnonzero(w > 0.8 * h)[:400]
+    if len(flat) < 4:
+        return guess
+    centre, height = quads[flat].mean(axis=1), float(np.median(h[flat]))
+    a, b = np.triu_indices(len(flat), 1)
+    dx, dy = (centre[b] - centre[a]).T
+    far = np.abs(dx) > 2 * height
+    near = far & (np.abs(dy - dx * np.tan(np.radians(guess))) <
+                  np.abs(dx) * np.tan(np.radians(reach + 0.2)) + height)
+    dx, dy = dx[near], dy[near]
+    if len(dx) < 3:
+        return guess
+
+    def in_rows(angles):
+        off = dy - dx * np.tan(np.radians(angles))[:, None]
+        # Of two angles that do nearly as well, the one closer to the guess: in a table
+        # with two columns, each entry also lines up with the next row's.
+        return np.exp(-(off / (0.15 * height)) ** 2).sum(axis=1) * (
+            1 - 0.15 * np.abs(angles - guess) / reach)
+
+    angles = guess + np.linspace(-reach, reach, 2 * int(np.ceil(reach / 0.08)) + 1)
+    score = in_rows(angles)
+    best = float(angles[int(np.argmax(score))])
+    if score.max() < 3 or score.max() < 1.05 * in_rows(np.array([guess]))[0]:
+        return guess
+    fine = best + np.linspace(-0.08, 0.08, 17)
+    return float(fine[int(np.argmax(in_rows(fine)))])
 
 
 class OCREngine:
-    """Singleton-style PaddleOCR wrapper with per-(lang, angle) caching."""
+    """Thread-safe wrapper: one detector per size, one recogniser per script."""
 
     def __init__(self) -> None:
-        self._instances = {}
-        self._instances_lock = threading.Lock()
-        # Serializes all .ocr() predict calls across threads.
-        self._predict_lock = threading.Lock()
+        self._lock = threading.RLock()
+        self._det = {}
+        self._rec = {}
+        self._pool = ThreadPoolExecutor(_cores(), thread_name_prefix="ocr-line")
 
-    # ------------------------------------------------------------------
-    # Instance management
-    # ------------------------------------------------------------------
-    def _get_instance(self, lang: str, use_angle_cls: bool):
-        """Return a cached PaddleOCR instance, creating it on first use."""
-        key = (lang, bool(use_angle_cls))
-        # Fast path: already created.
-        instance = self._instances.get(key)
-        if instance is not None:
-            return instance
+    # -- models -------------------------------------------------------------
+    @staticmethod
+    def _params(threads: int, **extra) -> dict:
+        params = {
+            "Global.log_level": "error",
+            "EngineConfig.onnxruntime.intra_op_num_threads": threads,
+            "EngineConfig.onnxruntime.inter_op_num_threads": 1,
+        }
+        params.update(extra)
+        return params
 
-        with self._instances_lock:
-            # Re-check inside the lock to avoid double construction.
-            instance = self._instances.get(key)
-            if instance is None:
-                # Imported lazily so importing this module is cheap and does
-                # not trigger PaddleOCR/Paddle initialization at import time.
-                from paddleocr import PaddleOCR
+    def _detector(self, side: int):
+        det = self._det.get(side)
+        if det is None:
+            from rapidocr import RapidOCR
 
-                # Accuracy-oriented inference tuning (all valid PaddleOCR
-                # 2.7.3 args, no extra model downloads):
-                #  - det_limit_side_len 1536 (vs default 960): lets the
-                #    detector use our high-DPI render instead of shrinking it,
-                #    so small/dense text is found.
-                #  - det_db_unclip_ratio 1.8 (vs 1.5): expands detected boxes
-                #    so characters at box edges aren't clipped before recog.
-                #  - det_db_box_thresh 0.5 (vs 0.6): recovers fainter text.
-                #  - use_dilation: connects broken strokes in noisy scans.
-                instance = PaddleOCR(
-                    use_angle_cls=bool(use_angle_cls),
-                    lang=lang,
-                    show_log=False,
-                    det_limit_side_len=1536,
-                    det_limit_type="max",
-                    det_db_unclip_ratio=1.8,
-                    det_db_box_thresh=0.5,
-                    use_dilation=True,
-                )
-                self._instances[key] = instance
-            return instance
+            extra = {"Det.limit_side_len": side, "Det.limit_type": "max",
+                     "Det.unclip_ratio": 1.6, "Det.box_thresh": 0.5}
+            if _TINY_DET.exists():
+                extra["Det.model_path"] = str(_TINY_DET)
+            det = self._det[side] = RapidOCR(
+                params=self._params(_cores(), **extra))._load_det_model()
+        return det
 
-    def detect_boxes(self, img_bgr: np.ndarray, *, lang: str = "en") -> list:
-        """Return text-line boxes (4-point polygons) for the image.
+    def _recogniser(self, lang: str, fast: bool = False):
+        if lang not in LANGUAGES:
+            raise ValueError("Unsupported language: {}".format(lang))
+        script = LANGUAGES[lang][1]
+        # The tiny model knows fewer characters, so it only stands in for Latin.
+        if fast and lang in ("en", "latin") and _TINY_REC.exists():
+            script = "tiny"
+        rec = self._rec.get(script)
+        if rec is None:
+            from rapidocr import RapidOCR
+            from rapidocr.utils.typings import LangRec, ModelType, OCRVersion
 
-        Used by the handwriting pipeline, which detects lines with PaddleOCR but
-        recognizes them with a handwriting model. We reuse the normal OCR call
-        and keep only its boxes - PaddleOCR 2.7.3's detection-only (``rec=False``)
-        path has a numpy truth-value bug, so we avoid it.
-        """
-        lines = self.ocr_lines(img_bgr, lang=lang, use_angle_cls=False)
-        return [line["box"] for line in lines]
+            extra = {"Rec.rec_batch_num": 1}
+            if script == "tiny":
+                extra["Rec.model_path"] = str(_TINY_REC)
+            elif script is not None:
+                extra.update({
+                    "Rec.lang_type": LangRec(script),
+                    "Rec.ocr_version": OCRVersion.PPOCRV5,
+                    "Rec.model_type": ModelType.MOBILE,
+                })
+            try:
+                rec = RapidOCR(params=self._params(1, **extra))._load_rec_model()
+            except Exception as exc:
+                raise RuntimeError(
+                    "Could not load the reading model for {}. It downloads once "
+                    "(about 10 MB), so check your internet connection and try "
+                    "again.".format(LANGUAGES[lang][0])
+                ) from exc
+            self._rec[script] = rec
+        return rec
 
-    def warmup(self, lang: str = "en") -> None:
-        """Preload a PaddleOCR instance (downloads weights on first run).
-
-        Called at application startup so the first real request does not pay
-        the model-load / weight-download cost. Runs a tiny dummy inference to
-        force lazy predictor initialization.
-        """
+    def warmup(self, lang: str = DEFAULT_LANG) -> None:
+        """Load the models ahead of the first page. Never raises."""
         try:
-            # Construction (which on first run downloads model weights from the
-            # network) is the failure-prone step, so it MUST be inside the guard:
-            # a first-run download failure / corrupt model cache must not abort
-            # server startup. Lazy construction then retries on the first real
-            # OCR request, where jobs.py turns any failure into a per-page error.
-            instance = self._get_instance(lang, use_angle_cls=False)
-            dummy = np.full((32, 32, 3), 255, dtype=np.uint8)
-            with self._predict_lock:
-                instance.ocr(dummy, cls=False)
+            with self._lock:
+                self._detector(DET_SIDE_MAX)
+                self._recogniser(lang)
         except Exception:
-            # Warmup is best-effort; a failure here must not crash startup.
             pass
 
-    # ------------------------------------------------------------------
-    # OCR
-    # ------------------------------------------------------------------
-    def _run(self, img_bgr: np.ndarray, lang: str, use_angle_cls: bool):
-        """Run PaddleOCR under the predict lock and return the raw lines list.
+    # -- steps --------------------------------------------------------------
+    def _detect(self, img: np.ndarray, side: int) -> np.ndarray:
+        """Four-point boxes, shape (n, 4, 2)."""
+        h, w = img.shape[:2]
+        if max(h, w) <= max(_LONG * min(h, w), side):
+            return self._detect_one(img, side)
+        # Shrinking a very long picture to fit would make its print unreadable.
+        step = max(int(1.5 * min(h, w)), side)  # no longer than can be seen in full size
+        lap = step // 5
+        found = np.zeros((0, 4, 2), np.float32)
+        start, end = 0, max(h, w)
+        while start < end:
+            stop = min(end, start + step)
+            if end - stop < step // 3:
+                stop = end
+            part = img[start:stop] if h > w else img[:, start:stop]
+            q = self._detect_one(part, side)
+            axis = 1 if h > w else 0
+            q[..., axis] += start
+            if start and len(q):
+                # In the overlap, a line cut by one piece is whole in the other.
+                q = q[q[..., axis].min(axis=1) > start + 2] if not len(found) else q
+                found, q = _merge_overlap(found, q, axis, start, start + lap)
+            found = np.concatenate([found, q])
+            if stop == end:
+                break
+            start = stop - lap
+        return found
 
-        Returns the list of ``[box, (text, conf)]`` entries (possibly empty).
+    def _detect_one(self, img: np.ndarray, side: int) -> np.ndarray:
+        # Shrink the page here, averaging pixels. The library's own resize skips
+        # pixels instead; the speckle that causes made it cut lines short.
+        scale = min(1.0, side / max(img.shape[:2]))
+        if scale < 1.0:
+            img = cv2.resize(img, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+        # Very small images are padded, so that the network always has some
+        # background around the text.
+        pad = 0
+        if min(img.shape[:2]) < 64:
+            pad = 32
+            img = cv2.copyMakeBorder(img, pad, pad, pad, pad,
+                                     cv2.BORDER_CONSTANT, value=(255, 255, 255))
+        out = self._detector(side)(img)
+        if out.boxes is None or len(out.boxes) == 0:
+            return np.zeros((0, 4, 2), np.float32)
+        return (np.asarray(out.boxes, np.float32) - pad) / scale
+
+    def _read(self, crops: list, lang: str, fast: bool = False) -> list:
+        """[(text, score)] for each crop, in order."""
+        if not crops:
+            return []
+        from rapidocr.ch_ppocr_rec.typings import TextRecInput
+
+        model = self._recogniser(lang, fast)
+
+        def one(crop):
+            out = model(TextRecInput(img=[crop], return_word_box=False))
+            text = str(out.txts[0] or "")
+            if lang in ("en", "latin"):
+                text = fix_rupee(part_amounts(fix_zeros(text.translate(_FULLWIDTH))))
+                if _ONLY_DASHES.fullmatch(text.strip()):
+                    text = "-" * len("".join(text.split()))
+            score = float(out.scores[0])
+            if is_odd_amount(text) or (lang in ("en", "latin") and _ONLY_CJK.fullmatch(text.strip())):
+                score = min(score, 0.5)  # to be checked by eye
+            return text.strip(), score
+
+        # Longest first, so that no thread is left finishing a long line alone.
+        order = sorted(range(len(crops)), key=lambda i: -crops[i].shape[1] / crops[i].shape[0])
+        res = [None] * len(crops)
+        for i, r in zip(order, self._pool.map(one, [crops[i] for i in order])):
+            res[i] = r
+        return res
+
+    def _unstack(self, img, quads, lang, fast):
+        """Divide tall boxes that hold several short entries, one below the other. Such a
+        column of figures would be read as one line running up the page."""
+        out = []
+        for q in quads:
+            w, h = (float(v[0]) for v in _side_lengths(q[None]))
+            parts = _stacked(_crop(img, q)) if h > _TALL * w else []
+            if len(parts) > 1:
+                tl, tr, br, bl = q
+                new = [np.stack([tl + a * (bl - tl), tr + a * (br - tr),
+                                 tr + b * (br - tr), tl + b * (bl - tl)]) for a, b, _ in parts]
+                read = self._read([_crop(img, p) for p in new], lang, fast)
+                # A figure is about 1.4 times as high as wide, two side by side half
+                # that. Figures lying on their side are wider than high.
+                upright = np.median([shape * len(t) for (_, _, shape), (t, _) in zip(parts, read)]) > 1.0
+                if upright and all(t for t, _ in read) and np.mean([s for _, s in read]) > 0.85:
+                    out += new
+                    continue
+            out.append(q)
+        return np.stack(out)
+
+    def _read_lines(self, crops: list, lang: str, fast: bool):
+        """Like ``_read``, but a crop that is taller than wide is tried upright and
+        on either side: it may be a "1", or a line of text running up the page.
+        Also returns which ones were read on their side: ``{index: quarter turns}``."""
+        read, sideways = self._read(crops, lang, fast), {}
+        if fast and lang in ("en", "latin"):
+            again = [i for i, (t, _) in enumerate(read) if _MAYBE_RUPEE.search(t)]
+            for i, r in zip(again, self._read([crops[i] for i in again], lang)):
+                read[i] = r if r[0] else read[i]
+        tall = [i for i, c in enumerate(crops) if c.shape[0] > _TALL * c.shape[1]]
+        left, right = (self._read([cv2.rotate(crops[i], code) for i in tall], lang, fast)
+                       for code in (cv2.ROTATE_90_COUNTERCLOCKWISE, cv2.ROTATE_90_CLOCKWISE))
+        for i, a, b in zip(tall, left, right):
+            # The wrong way round, some characters are not recognised at all.
+            best, quarter = (a, 3) if a[1] * len(a[0]) >= b[1] * len(b[0]) else (b, 1)
+            if len(best[0]) > 1 and best[1] > read[i][1] + 0.05:
+                read[i], sideways[i] = best, quarter
+        return read, sideways
+
+    def _find_turn(self, img: np.ndarray, quads: np.ndarray, lang: str, fast: bool) -> int:
+        """Degrees clockwise that make the page read normally.
+
+        The shape of the lines suggests it, and reading a few of them decides.
+        Only clearly elongated boxes have a say: a column of single digits is made
+        of tall boxes on a page that is perfectly upright.
         """
-        instance = self._get_instance(lang, use_angle_cls)
-        with self._predict_lock:
-            result = instance.ocr(img_bgr, cls=bool(use_angle_cls))
+        w, h = _side_lengths(quads)
+        long_side = np.maximum(w, h)
+        voters = long_side > 2.5 * np.minimum(w, h)
+        sideways = bool(voters.any()) and \
+            long_side[voters & (h > w)].sum() > 0.6 * long_side[voters].sum()
+        pool = np.flatnonzero(voters & (h > w) if sideways else voters)
+        if not len(pool):
+            pool = np.arange(len(quads))
+        ratio = np.minimum(np.maximum(w / h, h / w), 12.0)
 
-        if not result:
-            return []
-        page = result[0]
-        if page is None:
-            return []
+        def pick(among):
+            out = []
+            for i in among[np.argsort(-ratio[among])][:6]:
+                c = _crop(img, quads[i])
+                keep = int(min(c.shape[:2]) * 14)  # very long lines tell no more
+                out.append(c[:keep, :keep])
+            return out
+
+        crops = pick(pool)
+
+        def total(code):
+            turned = crops if code is None else [cv2.rotate(c, code) for c in crops]
+            res = self._read(turned, lang, fast)
+            chars = max(1, sum(len(t) for t, _ in res))
+            return (sum(s * len(t) for t, s in res if s >= MIN_SCORE),
+                    sum(s * len(t) for t, s in res) / chars)
+
+        as_is, sure = total(None)
+        if not sideways and sure >= 0.93:
+            return 0
+        options = ({90: cv2.ROTATE_90_CLOCKWISE, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
+                   if sideways else {180: cv2.ROTATE_180})
+        best, turn = max((total(code)[0], t) for t, code in options.items())
+        if best <= 1.15 * as_is:
+            return 0
+        rest = np.setdiff1d(np.arange(len(quads)), pool)
+        if sideways and len(rest):
+            # One long label up the side of a chart must not turn all its figures.
+            # Every line has one voice here, however long it is.
+            others = pick(rest)
+
+            def voices(code):
+                return sum(s * min(len(t), 4) for group in (crops, others) for t, s in self._read(
+                    [cv2.rotate(c, code) for c in group] if code is not None else group, lang, fast)
+                    if s >= MIN_SCORE)
+
+            if voices(options[turn]) <= voices(None):
+                return 0
+        return turn
+
+    # -- public -------------------------------------------------------------
+    def read_page(self, img_bgr: np.ndarray, *, lang: str = DEFAULT_LANG,
+                  fast: bool = False, reader=None) -> OCRPage:
+        """Read every line on a page, whichever way up it was scanned.
+
+        ``reader`` replaces the recogniser: a function from line images to their
+        texts."""
+        if img_bgr is None or getattr(img_bgr, "size", 0) == 0:
+            return OCRPage()
+        if img_bgr.ndim == 2:
+            img_bgr = cv2.cvtColor(img_bgr, cv2.COLOR_GRAY2BGR)
+        with self._lock:
+            return self._read_page(img_bgr, lang, fast, reader)
+
+    def _read_page(self, img, lang, fast, reader) -> OCRPage:
+        side = DET_SIDE_FAST if fast else DET_SIDE_MAX
+        quads = self._detect(img, side)
+        turn = self._find_turn(img, quads, lang, fast) if len(quads) else 0
+        if turn:
+            img = cv2.rotate(img, {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180,
+                                   270: cv2.ROTATE_90_COUNTERCLOCKWISE}[turn])
+            # Look again: lines on their side are often found in pieces.
+            quads = self._detect(img, side)
+
+        page = OCRPage(rotation=turn, width=float(img.shape[1]), height=float(img.shape[0]))
+        if not len(quads):
+            return page
+        if reader is None:
+            quads = self._unstack(img, quads, lang, fast)
+        crops = [_crop(img, q) for q in quads]
+        read, sideways = (([(t, 1.0) for t in reader(crops)], {}) if reader else
+                          self._read_lines(crops, lang, fast))
+
+        page.skew = measure_skew(quads)
+        a = np.radians(-page.skew)
+        rot = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
+        centre = np.array([page.width / 2.0, page.height / 2.0])
+        back = (360 - turn) % 360
+        for i, (q, (text, score)) in enumerate(zip(quads, read)):
+            w, h = (float(v[0]) for v in _side_lengths(q[None]))
+            # Specks and stains are "read" with next to no confidence. A line that
+            # is clearly a line is kept however doubtful, to be checked by eye.
+            if not text or score < (MIN_WIDE if w > 3 * h and len(text) > 2 else MIN_SCORE):
+                continue
+            if lang in ("en", "latin") and w > 6 * h and _ONLY_DASHES.fullmatch(text):
+                continue
+            flat = (q - centre) @ rot.T + centre
+            x0, y0 = flat.min(axis=0)
+            x1, y1 = flat.max(axis=0)
+            # The first corner is where the first letter is.
+            q = np.roll(q, sideways.get(i, 0), axis=0)
+            page.lines.append(OCRLine(
+                text=text, confidence=score,
+                box=_turn_points(q, back, img.shape[1], img.shape[0]),
+                rect=(float(x0), float(y0), float(x1), float(y1)),
+                sideways=i in sideways,
+            ))
         return page
 
-    @staticmethod
-    def _line_y(box) -> float:
-        """Top-y coordinate of a detection box (4 [x, y] points)."""
-        return min(float(pt[1]) for pt in box)
 
-    @staticmethod
-    def _line_x(box) -> float:
-        """Left-x coordinate of a detection box (4 [x, y] points)."""
-        return min(float(pt[0]) for pt in box)
-
-    @staticmethod
-    def _line_height(box) -> float:
-        ys = [float(pt[1]) for pt in box]
-        return max(ys) - min(ys)
-
-    def ocr_lines(
-        self, img_bgr: np.ndarray, *, lang: str, use_angle_cls: bool
-    ) -> list:
-        """Return detected text lines in reading order.
-
-        Each element is ``{"text": str, "confidence": float, "box": list}``.
-        Lines are grouped into rows by their vertical position, and within a
-        row sorted left-to-right, approximating natural reading order.
-
-        NOTE: this assumes a SINGLE-column layout. On a multi-column scan,
-        side-by-side lines at the same vertical position are merged into one row
-        and emitted left-to-right, so the two columns come out interleaved. Real
-        column reconstruction (XY-cut / gutter detection) is not implemented yet.
-        Born-digital multi-column PDFs take the text-layer path (textlayer.py,
-        same single-column caveat) or the Gemini path.
-        """
-        raw = self._run(img_bgr, lang, use_angle_cls)
-
-        items = []
-        for entry in raw:
-            try:
-                box, payload = entry[0], entry[1]
-                text, conf = payload[0], payload[1]
-                if text is None or not box:
-                    continue
-                # Compute geometry inside the guard so a single malformed
-                # detection box is skipped rather than aborting the whole page.
-                y = self._line_y(box)
-                x = self._line_x(box)
-                h = self._line_height(box)
-            except (TypeError, IndexError, ValueError):
-                continue
-            items.append(
-                {
-                    "text": str(text),
-                    "confidence": float(conf),
-                    "box": box,
-                    "_y": y,
-                    "_x": x,
-                    "_h": h,
-                }
-            )
-
-        if not items:
-            return []
-
-        # Group items into rows: two items share a row if their top-y values
-        # are within a tolerance derived from the median glyph height.
-        heights = [it["_h"] for it in items if it["_h"] > 0]
-        median_h = float(np.median(heights)) if heights else 12.0
-        tol = max(median_h * 0.6, 6.0)
-
-        # Sort primarily by y so we can sweep rows top-to-bottom.
-        items.sort(key=lambda it: (it["_y"], it["_x"]))
-
-        rows = []
-        current = [items[0]]
-        current_y = items[0]["_y"]
-        for it in items[1:]:
-            if abs(it["_y"] - current_y) <= tol:
-                current.append(it)
-            else:
-                rows.append(current)
-                current = [it]
-                current_y = it["_y"]
-        rows.append(current)
-
-        ordered = []
-        for row in rows:
-            row.sort(key=lambda it: it["_x"])
-            for it in row:
-                ordered.append(
-                    {
-                        "text": it["text"],
-                        "confidence": it["confidence"],
-                        "box": it["box"],
-                    }
-                )
-        return ordered
-
-    def ocr_text(
-        self, img_bgr: np.ndarray, *, lang: str, use_angle_cls: bool
-    ) -> str:
-        """Return all detected text joined in reading order by newlines."""
-        text, _ = self.ocr_text_conf(
-            img_bgr, lang=lang, use_angle_cls=use_angle_cls
-        )
-        return text
-
-    def ocr_text_conf(
-        self, img_bgr: np.ndarray, *, lang: str, use_angle_cls: bool
-    ):
-        """Return ``(text, mean_confidence)`` for the image.
-
-        ``mean_confidence`` is the average per-line recognition confidence in
-        ``[0, 1]`` (or ``None`` if nothing was detected). It lets the UI flag
-        pages the OCR engine itself is unsure about.
-        """
-        lines = self.ocr_lines(
-            img_bgr, lang=lang, use_angle_cls=use_angle_cls
-        )
-        text = "\n".join(line["text"] for line in lines)
-        if not lines:
-            return text, None
-        conf = sum(line["confidence"] for line in lines) / len(lines)
-        return text, float(conf)
-
-
-# Module-level singleton.
 engine = OCREngine()

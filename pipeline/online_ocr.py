@@ -1,7 +1,7 @@
 """Optional ONLINE OCR via Google Gemini (handwriting + printed transcription).
 
 This is an OPT-IN, accuracy-first fallback for pages the local engines
-(PaddleOCR / TrOCR) read poorly. It sends a rendered PAGE IMAGE to Google's
+(PP-OCR) read poorly. It sends a rendered PAGE IMAGE to Google's
 Gemini API and returns a verbatim transcription.
 
 PRIVACY: enabling this uploads page images to Google's servers - the bytes
@@ -13,14 +13,16 @@ SETUP: get a free API key from https://aistudio.google.com/ (Google AI Studio)
 and pass it as ``api_key`` (or wire it to a ``GEMINI_API_KEY`` env var in the
 caller). No extra pip dependency is needed: this module talks to the REST API
 with the Python standard library only (``urllib.request`` + ``json`` +
-``base64``). ``cv2`` is used to PNG-encode the OpenCV image.
+``base64``). ``cv2`` is used to JPEG-encode the page image.
 
 Importing this module performs NO network call and has no import-time side
 effects.
 """
 
 import base64
+import http.client
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -41,47 +43,40 @@ _GENERATE_URL = _API_BASE + "/{model}:generateContent"
 # URLs/logs). Header name is literally "x-goog-api-key".
 _API_KEY_HEADER = "x-goog-api-key"
 
-# Strong handwriting-capable models, FREE-TIER-FRIENDLY first. As of 2026 the
-# Pro models are NOT available on the API free tier (free-tier limit 0), so the
-# default auto-pick must be a Flash model - Flash is already excellent at
-# handwriting (benchmarked ~95% char-acc on a real cursive page). Users with
-# paid billing can still select a Pro model from the dropdown.
+# Vision models, best free one first. Google retires model ids every few months
+# (``gemini-2.5-flash``, the previous default, was shut down on 1 Dec 2026 and is
+# now silently answered by a Lite model), so nothing here is trusted blindly: the
+# list the key can really use is fetched and matched against this order, and an
+# unknown newer Flash model is preferred over giving up.
 SUPPORTED_MODELS = (
-    "gemini-3.8-flash",        # strongest free-tier Flash model
+    "gemini-3.8-flash",
     "gemini-3.6-flash",
-    "gemini-3.5-flash-lite",   # free-tier, lighter/faster, slightly weaker
+    "gemini-3.5-flash",
+    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-2.5-flash-lite",
-    "gemini-3.1-pro-preview",  # needs PAID billing (not free tier)
 )
 DEFAULT_MODEL = SUPPORTED_MODELS[0]
 
-# Google still accepts these ids but answers them with another model
-# (gemini-2.5-flash gets a weaker Lite one since 1 Dec 2026). Browsers may have
-# them saved, so they are mapped to the default.
-RETIRED_MODELS = frozenset({"gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.5-flash"})
+# Ids that older versions of this app saved in the browser. They no longer mean
+# what they did, so they fall back to the default.
+RETIRED_MODELS = frozenset({
+    "gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.1-pro-preview",
+    "gemini-2.0-flash", "gemini-2.0-flash-lite", "gemini-1.5-flash", "gemini-1.5-pro",
+})
 
-# The strongest free model is often overloaded (HTTP 503 "high demand") or out of
-# quota while the light one still answers. Then the light one is asked instead, and
-# straight away for the next few minutes.
+# The best free model is often overloaded ("high demand", HTTP 503) while the light
+# one still answers within seconds. So the light one is asked next, without waiting,
+# and for the next few minutes it is asked first.
 BACKUP_MODEL = "gemini-3.5-flash-lite"
-BUSY_CODES = frozenset({429, 500, 502, 503, 504})
+_BUSY_CODES = frozenset({408, 429, 500, 502, 503, 504})  # 408: gave no answer in time
 _BUSY_SECONDS = 600
 _busy_until = {}  # model id -> time.monotonic() until which it is not asked
 
-
-def model_to_ask(model_id: str) -> str:
-    """``model_id``, or the backup while that one is known to be overloaded."""
-    return BACKUP_MODEL if time.monotonic() < _busy_until.get(model_id, 0) else model_id
-
-
-def use_backup(model_id: str, code=None) -> bool:
-    """After a failure: is the backup worth asking? Remembers an overload."""
-    if model_id == BACKUP_MODEL or (code is not None and code not in BUSY_CODES):
-        return False
-    if code != 429:  # a used-up quota belongs to one key, an overload to everyone
-        _busy_until[model_id] = time.monotonic() + _BUSY_SECONDS
-    return True
+# Waits between attempts when Gemini is busy or the per-minute limit is hit. The
+# free tier counts requests per minute, so a short wait usually gets through.
+_RETRY_WAITS = (4.0, 12.0, 30.0)
+_RETRY_CODES = frozenset({429, 500, 502, 503, 504})
 
 # Verbatim-transcription instruction. The online path runs for ANY page that
 # needs OCR (handwritten OR printed), so this must NOT exclude printed text -
@@ -143,7 +138,7 @@ def _resolve_model(model) -> str:
     Accepts either a bare id ("gemini-2.5-pro") or the "models/<id>" form and
     normalizes to the bare id used in the URL placeholder.
     """
-    name = (model or DEFAULT_MODEL).strip()
+    name = str(model or "").strip()
     if name.startswith("models/"):
         name = name[len("models/"):]
     if not name or name in RETIRED_MODELS:
@@ -151,12 +146,12 @@ def _resolve_model(model) -> str:
     return name
 
 
-def _encode_image_b64(img_bgr: np.ndarray):
-    """Downscale a huge image, JPEG-encode it, return ``(base64_str, mime_type)``.
+class QuotaError(RuntimeError):
+    """The key's free allowance is used up for now."""
 
-    Caps the longest side at ``_MAX_IMAGE_SIDE`` and uses JPEG (much smaller than
-    PNG for scans/photos) so the request uploads quickly even on slow links.
-    """
+
+def encode_jpeg(img_bgr: np.ndarray) -> bytes:
+    """Shrink a huge page and encode it as JPEG, ready to send."""
     if img_bgr is None or getattr(img_bgr, "size", 0) == 0:
         raise RuntimeError(
             "Online OCR received an empty image; nothing to transcribe."
@@ -174,12 +169,8 @@ def _encode_image_b64(img_bgr: np.ndarray):
         ".jpg", img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), _JPEG_QUALITY]
     )
     if not ok:
-        raise RuntimeError(
-            "Online OCR could not encode the page image (cv2.imencode failed). "
-            "Check that the image is a valid HxWx3 uint8 array."
-        )
-    # Standard base64 of the raw JPEG file bytes - NOT a data: URI.
-    return base64.standard_b64encode(buf.tobytes()).decode("ascii"), "image/jpeg"
+        raise RuntimeError("Online OCR could not encode the page image.")
+    return buf.tobytes()
 
 
 def _build_request_body(image_b64: str, mime_type: str, prompt: str) -> dict:
@@ -247,8 +238,13 @@ def _extract_text(payload: dict) -> str:
     # ``part.get("text", "")`` only defaults when the key is ABSENT; an explicit
     # ``{"text": null}`` would yield None and break the join. Coerce defensively.
     text = "".join(
-        str(part.get("text") or "") for part in parts if isinstance(part, dict)
+        str(part.get("text") or "") for part in parts
+        if isinstance(part, dict) and not part.get("thought")  # its thinking, not the page
     )
+    # The whole answer may come wrapped as a code block.
+    fence = re.fullmatch(r"\s*```\w*\n(.*?)\n?```\s*", text, re.S)
+    if fence and "```" not in fence[1]:
+        text = fence[1]
 
     if not text.strip():
         if finish_reason and finish_reason != "STOP":
@@ -263,8 +259,12 @@ def _extract_text(payload: dict) -> str:
             "Gemini returned an empty transcription for this page."
         )
 
-    # On a clean STOP we return the text as-is; if truncated but non-empty we
-    # still return what we have (a partial transcription beats failing hard).
+    if finish_reason not in (None, "", "STOP", "FINISH_REASON_UNSPECIFIED"):
+        # Never pass off half a page as a whole one.
+        raise RuntimeError(
+            "Gemini stopped before the end of the page (finishReason={}).".format(
+                finish_reason)
+        )
     return text
 
 
@@ -331,6 +331,67 @@ def _friendly_http_error(err: urllib.error.HTTPError) -> RuntimeError:
     )
 
 
+def model_to_ask(model_id: str) -> str:
+    """``model_id``, or the light model while that one is known to be overloaded."""
+    return BACKUP_MODEL if time.monotonic() < _busy_until.get(model_id, 0) else model_id
+
+
+def use_backup(model_id: str, code) -> bool:
+    """After a failure: is the light model worth asking? Remembers an overload."""
+    if model_id == BACKUP_MODEL or code not in _BUSY_CODES:
+        return False
+    if code != 429:  # a used-up quota belongs to one key, an overload to everyone
+        _busy_until[model_id] = time.monotonic() + _BUSY_SECONDS
+    return True
+
+
+def without_key(message, api_key) -> str:
+    """Google sometimes repeats the key in its own error text. Take it out."""
+    text = str(message)
+    key = str(api_key or "").strip()
+    if key:
+        text = text.replace(key, "[key]")
+    return re.sub(r"(api_key:)\S+?(?=['\"\s]|$)", r"\1[key]", text)
+
+
+def _fetch(request, timeout) -> dict:
+    """Send a request and return the JSON object in the reply. Every failure
+    becomes a one-line RuntimeError that never contains the key."""
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            raw = response.read()
+    except urllib.error.HTTPError as err:
+        friendly = without_key(_friendly_http_error(err),
+                               request.headers.get(_API_KEY_HEADER.capitalize()))
+        error = (QuotaError if err.code == 429 else RuntimeError)(friendly)
+        error.code = err.code
+        raise error from None
+    except (urllib.error.URLError, TimeoutError) as err:
+        reason = getattr(err, "reason", err)
+        if isinstance(reason, TimeoutError):
+            error = RuntimeError("The Gemini request timed out after {}s.".format(timeout))
+            error.code = 408
+            raise error from None
+        raise RuntimeError(
+            "Could not reach the Gemini API ({}). Check your internet "
+            "connection.".format(reason)
+        ) from None
+    except (OSError, http.client.HTTPException) as err:
+        # The connection dropped half way through the reply.
+        raise RuntimeError(
+            "The connection to Gemini dropped ({}).".format(type(err).__name__)
+        ) from None
+    try:
+        payload = json.loads(raw.decode("utf-8", "replace"))
+    except (ValueError, AttributeError) as err:
+        raise RuntimeError(
+            "Gemini returned a reply that was not valid JSON ({}).".format(err)
+        ) from None
+    if not isinstance(payload, dict):
+        raise RuntimeError("Gemini returned an unexpected reply (not a JSON object).")
+    return payload
+
+
 def list_models(api_key, *, timeout=30) -> list:
     """Validate the key and return available bare model ids (no network on import).
 
@@ -350,31 +411,7 @@ def list_models(api_key, *, timeout=30) -> list:
         method="GET",
         headers={_API_KEY_HEADER: api_key},
     )
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read()
-    except urllib.error.HTTPError as err:
-        raise _friendly_http_error(err) from None
-    except urllib.error.URLError as err:
-        raise RuntimeError(
-            "Could not reach the Gemini API ({}). Check your internet "
-            "connection.".format(err.reason)
-        ) from None
-    except TimeoutError:
-        raise RuntimeError(
-            "The Gemini request timed out after {}s.".format(timeout)
-        ) from None
-    try:
-        payload = json.loads(raw.decode("utf-8", "replace"))
-    except (ValueError, AttributeError) as err:
-        raise RuntimeError(
-            "Gemini returned a non-JSON model list ({}).".format(err)
-        ) from None
-    if not isinstance(payload, dict):
-        raise RuntimeError(
-            "Gemini returned an unexpected model-list response (not a JSON object)."
-        )
-
+    payload = _fetch(request, timeout)
     out = []
     for entry in payload.get("models") or []:
         if not isinstance(entry, dict):
@@ -399,124 +436,106 @@ def best_available_model(available) -> str:
     for m in SUPPORTED_MODELS:
         if m in avail:
             return m
+    # None of the names we know: take the newest full Flash model on offer.
+    def version(name):
+        return [int(n) for n in re.findall(r"\d+", name)[:2]]
+
+    flash = [m for m in avail if re.fullmatch(r"gemini-[\d.]+-flash(-lite)?", m)]
+    if flash:
+        return max(flash, key=lambda m: (version(m), not m.endswith("lite")))
     return DEFAULT_MODEL
 
 
-def transcribe_image_bgr(
-    img_bgr: np.ndarray,
+def usable_models(available) -> list:
+    """The models to offer in the menu, best first."""
+    avail = set(available or ())
+    known = [m for m in SUPPORTED_MODELS if m in avail]
+    best = best_available_model(avail)
+    return known if best in known else [best] + known
+
+
+def replacement_model(api_key, failed: str):
+    """After a "model not found" reply, ask which models the key does have and
+    return the best other one, or None."""
+    try:
+        best = best_available_model(m for m in list_models(api_key) if m != failed)
+    except RuntimeError:
+        return None
+    return best if best != failed else None
+
+
+def transcribe_jpeg(
+    jpeg: bytes,
     *,
     api_key,
     model=None,
     prompt=None,
     timeout=120,
+    should_stop=None,
+    on_backup=None,
 ) -> str:
-    """Transcribe an OpenCV BGR page image with Gemini and return the text.
+    """Transcribe a page image with Gemini and return its text.
 
-    Parameters
-    ----------
-    img_bgr : np.ndarray
-        An OpenCV ``HxWx3`` BGR ``uint8`` image (a rendered PDF page).
-    api_key : str
-        A Gemini API key from https://aistudio.google.com/. Required.
-    model : str, optional
-        A model id from :data:`SUPPORTED_MODELS` (bare id or "models/<id>").
-        Defaults to :data:`DEFAULT_MODEL`.
-    prompt : str, optional
-        Override the verbatim-transcription instruction
-        (:data:`DEFAULT_PROMPT`).
-    timeout : float, optional
-        Per-request socket timeout in seconds (default 120).
-
-    Returns
-    -------
-    str
-        The verbatim transcription (line breaks preserved).
-
-    Raises
-    ------
-    RuntimeError
-        With an actionable, single-line message (never a raw stack trace) for
-        a missing/empty key, an invalid key, a rate limit, a network/timeout
-        failure, or an empty/safety-blocked response.
+    When the model is overloaded or its limit is reached, the light model is asked
+    instead (and ``on_backup`` is called if that one read the page). If it is busy as
+    well, waits and tries again.
+    ``should_stop`` is polled during those waits so a cancelled job ends quickly.
+    Raises ``QuotaError`` when the limit does not clear, or a one-line
+    ``RuntimeError`` for anything else.
     """
     if not is_configured(api_key):
         raise RuntimeError(
             "Online OCR needs a Gemini API key but none was provided. Get a "
-            "free key from https://aistudio.google.com/ and pass it as the "
-            "api_key argument (or set GEMINI_API_KEY)."
+            "free key from https://aistudio.google.com/."
         )
-
     api_key = _clean_key(api_key)
-    model_id = model_to_ask(_resolve_model(model))
-    prompt_text = prompt if (prompt and prompt.strip()) else DEFAULT_PROMPT
-
-    image_b64, mime_type = _encode_image_b64(img_bgr)
+    image_b64 = base64.standard_b64encode(jpeg).decode("ascii")
     if len(image_b64) > _MAX_INLINE_B64_BYTES:
-        raise RuntimeError(
-            "Page image is too large for an inline Gemini request "
-            "(~{:.1f} MB base64; the 20 MB inline limit applies to the whole "
-            "request). Render the page at a lower DPI, or use Gemini's Files "
-            "API for payloads this big.".format(
-                len(image_b64) / (1024 * 1024)
-            )
-        )
-
-    body = _build_request_body(image_b64, mime_type, prompt_text)
+        raise RuntimeError("The page image is too large to send to Gemini.")
+    body = _build_request_body(
+        image_b64, "image/jpeg", prompt if (prompt and prompt.strip()) else DEFAULT_PROMPT)
     data = json.dumps(body).encode("utf-8")
-    url = _GENERATE_URL.format(model=model_id)
+    wanted = _resolve_model(model)
+    model_id = model_to_ask(wanted)
 
-    request = urllib.request.Request(
-        url,
-        data=data,
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            _API_KEY_HEADER: api_key,  # already cleaned/validated above
-        },
-    )
+    def ask(name):
+        text = _extract_text(_fetch(urllib.request.Request(
+            _GENERATE_URL.format(model=name), data=data, method="POST",
+            headers={"Content-Type": "application/json", _API_KEY_HEADER: api_key},
+        ), timeout))
+        if name == BACKUP_MODEL != wanted and on_backup is not None:
+            on_backup()
+        return text
 
-    def ask_backup():
-        return transcribe_image_bgr(img_bgr, api_key=api_key, model=BACKUP_MODEL,
-                                    prompt=prompt, timeout=timeout)
+    def check():
+        if should_stop is not None and should_stop():
+            raise RuntimeError("Cancelled.")
 
-    try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            raw = response.read()
-    except urllib.error.HTTPError as err:
-        if use_backup(model_id, err.code):
-            return ask_backup()
-        # Non-2xx: surface the API's own error message via a friendly mapping.
-        raise _friendly_http_error(err) from None
-    except urllib.error.URLError as err:
-        if isinstance(err.reason, TimeoutError) and use_backup(model_id):
-            return ask_backup()
-        # DNS failure, connection refused, TLS error, or a socket timeout
-        # (which arrives wrapped as URLError(reason=timeout)).
-        raise RuntimeError(
-            "Could not reach the Gemini API ({}). Check your internet "
-            "connection and that generativelanguage.googleapis.com is "
-            "reachable; the request may also have timed out (timeout={}s)."
-            .format(err.reason, timeout)
-        ) from None
-    except TimeoutError as err:  # bare socket timeout on some Python versions
-        if use_backup(model_id):
-            return ask_backup()
-        raise RuntimeError(
-            "The Gemini request timed out after {}s. Try a smaller image, a "
-            "lighter model, or a longer timeout.".format(timeout)
-        ) from None
+    waits = list(_RETRY_WAITS)
+    while True:
+        try:
+            return ask(model_id)
+        except RuntimeError as exc:
+            code = getattr(exc, "code", None)
+            if code == 404:
+                other = replacement_model(api_key, model_id)
+                if other is None:
+                    raise
+                return ask(other)
+            if use_backup(model_id, code):
+                check()
+                model_id = BACKUP_MODEL
+                continue
+            if not waits or code not in _RETRY_CODES:
+                raise
+        until = time.monotonic() + waits.pop(0)
+        while time.monotonic() < until:
+            check()
+            time.sleep(0.2)
 
-    try:
-        payload = json.loads(raw.decode("utf-8", "replace"))
-    except (ValueError, AttributeError) as err:
-        raise RuntimeError(
-            "Gemini returned a response that was not valid JSON ({}). The "
-            "service may be having problems; retry shortly.".format(err)
-        ) from None
-    if not isinstance(payload, dict):
-        raise RuntimeError(
-            "Gemini returned an unexpected response (not a JSON object); "
-            "retry shortly."
-        )
 
-    return _extract_text(payload)
+def transcribe_image_bgr(img_bgr: np.ndarray, *, api_key, **kwargs) -> str:
+    """Same as :func:`transcribe_jpeg`, from an OpenCV image."""
+    if is_configured(api_key):
+        _clean_key(api_key)  # complain about a bad key before doing any work
+    return transcribe_jpeg(encode_jpeg(img_bgr), api_key=api_key, **kwargs)

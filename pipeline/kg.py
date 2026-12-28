@@ -54,16 +54,18 @@ import numpy as np
 # Reuse the verified, security-tested helpers from the OCR client so the key is
 # sanitized identically and HTTP errors never leak it.
 from pipeline.online_ocr import (
+    BACKUP_MODEL,
+    DEFAULT_MODEL,
+    RETIRED_MODELS,
     _API_BASE,
     _API_KEY_HEADER,
     _clean_key,
     _friendly_http_error,
-    BACKUP_MODEL,
-    DEFAULT_MODEL,
-    RETIRED_MODELS,
     is_configured,
     model_to_ask,
+    replacement_model,
     use_backup,
+    without_key,
 )
 
 # ---------------------------------------------------------------------------
@@ -75,6 +77,7 @@ _EMBED_URL = _API_BASE + "/{model}:embedContent"  # single-item fallback
 
 # Triple extraction must default to a FREE-TIER model (Flash). Pro/preview
 # models return HTTP 429 limit:0 on the free tier - see online_ocr notes.
+# The default follows online_ocr, which is where retired model ids are handled.
 DEFAULT_TRIPLE_MODEL = DEFAULT_MODEL
 
 # Embeddings: the wire format wants the "models/" prefix in the per-request
@@ -212,7 +215,8 @@ def _post_json(url: str, body: dict, api_key: str, *, timeout: float) -> dict:
             if err.code in _RETRY_STATUSES and attempt < _RETRY_ATTEMPTS - 1:
                 time.sleep(_RETRY_BASE_DELAY * (2 ** attempt))
                 continue
-            raise GeminiHTTPError(str(_friendly_http_error(err)), code=err.code) from None
+            raise GeminiHTTPError(
+                without_key(_friendly_http_error(err), api_key), code=err.code) from None
         except urllib.error.URLError as err:
             raise RuntimeError(
                 "Could not reach the Gemini API ({}). Check your internet "
@@ -236,7 +240,7 @@ def _post_json(url: str, body: dict, api_key: str, *, timeout: float) -> dict:
             ) from None
     else:  # pragma: no cover - loop always breaks or raises
         raise GeminiHTTPError(
-            str(_friendly_http_error(last_http_err)),
+            without_key(_friendly_http_error(last_http_err), api_key),
             code=getattr(last_http_err, "code", None),
         )
 
@@ -260,9 +264,9 @@ def _resolve_model(model, default: str) -> str:
     name = (str(model).strip() if model else "") or default
     if name.startswith("models/"):
         name = name[len("models/"):]
-    if not name or name in RETIRED_MODELS:
+    if name in RETIRED_MODELS:
         return default
-    return name
+    return name or default
 
 
 # Process-level cache of the discovered embedding model, keyed by a HASH of the
@@ -290,7 +294,7 @@ def _list_embedding_models(api_key, *, timeout=30) -> list:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read()
     except urllib.error.HTTPError as err:
-        raise _friendly_http_error(err) from None
+        raise RuntimeError(without_key(_friendly_http_error(err), api_key)) from None
     except urllib.error.URLError as err:
         raise RuntimeError(
             "Could not reach the Gemini API ({}). Check your internet "
@@ -520,11 +524,15 @@ def extract_triples(text: str, *, api_key, model=None, timeout: float = 120) -> 
         payload = _post_json(
             _GENERATE_URL.format(model=model_id), body, api_key, timeout=timeout
         )
-    except GeminiHTTPError as err:
-        if not use_backup(model_id, err.code):
+    except GeminiHTTPError as exc:
+        # The model was retired or the key cannot use it: try the best one it has.
+        # If it is only overloaded, the light one will do.
+        other = replacement_model(api_key, model_id) if exc.code == 404 else \
+            BACKUP_MODEL if use_backup(model_id, exc.code) else None
+        if other is None:
             raise
         payload = _post_json(
-            _GENERATE_URL.format(model=BACKUP_MODEL), body, api_key, timeout=timeout
+            _GENERATE_URL.format(model=other), body, api_key, timeout=timeout
         )
     return _parse_triple_payload(payload)
 
