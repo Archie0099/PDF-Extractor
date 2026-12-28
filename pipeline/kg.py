@@ -58,6 +58,8 @@ from pipeline.online_ocr import (
     _API_KEY_HEADER,
     _clean_key,
     _friendly_http_error,
+    DEFAULT_MODEL,
+    RETIRED_MODELS,
     is_configured,
 )
 
@@ -70,7 +72,7 @@ _EMBED_URL = _API_BASE + "/{model}:embedContent"  # single-item fallback
 
 # Triple extraction must default to a FREE-TIER model (Flash). Pro/preview
 # models return HTTP 429 limit:0 on the free tier - see online_ocr notes.
-DEFAULT_TRIPLE_MODEL = "gemini-2.5-flash"
+DEFAULT_TRIPLE_MODEL = DEFAULT_MODEL
 
 # Embeddings: the wire format wants the "models/" prefix in the per-request
 # "model" field. The embedding model id has CHANGED over time - Google retired
@@ -255,7 +257,9 @@ def _resolve_model(model, default: str) -> str:
     name = (str(model).strip() if model else "") or default
     if name.startswith("models/"):
         name = name[len("models/"):]
-    return name or default
+    if not name or name in RETIRED_MODELS:
+        return default
+    return name
 
 
 # Process-level cache of the discovered embedding model, keyed by a HASH of the
@@ -505,7 +509,6 @@ def extract_triples(text: str, *, api_key, model=None, timeout: float = 120) -> 
     body = {
         "contents": [{"parts": [{"text": _TRIPLE_PROMPT + clean}]}],
         "generationConfig": {
-            "temperature": 0,
             "responseMimeType": "application/json",
             "responseSchema": _TRIPLE_SCHEMA,
         },

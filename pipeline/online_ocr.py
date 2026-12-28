@@ -46,14 +46,19 @@ _API_KEY_HEADER = "x-goog-api-key"
 # handwriting (benchmarked ~95% char-acc on a real cursive page). Users with
 # paid billing can still select a Pro model from the dropdown.
 SUPPORTED_MODELS = (
-    "gemini-2.5-flash",        # free-tier workhorse; strong handwriting
-    "gemini-3.5-flash",        # newer flash if the key exposes it
-    "gemini-2.5-flash-lite",   # free-tier, lighter/faster, slightly weaker
+    "gemini-3.8-flash",        # strongest free-tier Flash model
+    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",   # free-tier, lighter/faster, slightly weaker
     "gemini-3.1-flash-lite",
-    "gemini-2.5-pro",          # better accuracy but needs PAID billing (not free tier)
-    "gemini-3.1-pro-preview",
+    "gemini-2.5-flash-lite",
+    "gemini-3.1-pro-preview",  # needs PAID billing (not free tier)
 )
 DEFAULT_MODEL = SUPPORTED_MODELS[0]
+
+# Google still accepts these ids but answers them with another model
+# (gemini-2.5-flash gets a weaker Lite one since 1 Dec 2026). Browsers may have
+# them saved, so they are mapped to the default.
+RETIRED_MODELS = frozenset({"gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.5-flash"})
 
 # Verbatim-transcription instruction. The online path runs for ANY page that
 # needs OCR (handwritten OR printed), so this must NOT exclude printed text -
@@ -118,7 +123,9 @@ def _resolve_model(model) -> str:
     name = (model or DEFAULT_MODEL).strip()
     if name.startswith("models/"):
         name = name[len("models/"):]
-    return name or DEFAULT_MODEL
+    if not name or name in RETIRED_MODELS:
+        return DEFAULT_MODEL
+    return name
 
 
 def _encode_image_b64(img_bgr: np.ndarray):
@@ -168,10 +175,8 @@ def _build_request_body(image_b64: str, mime_type: str, prompt: str) -> dict:
                 ]
             }
         ],
-        "generationConfig": {
-            "temperature": 0,
-            "responseMimeType": "text/plain",
-        },
+        # No temperature: current Flash models dropped the sampling settings.
+        "generationConfig": {"responseMimeType": "text/plain"},
     }
 
 

@@ -112,7 +112,7 @@
     // Pre-populate the model dropdown with free-tier-friendly defaults so a
     // model is always selectable, even before "Check key" runs (clicking
     // "Check key" then refines the list to exactly what your key can use).
-    populateModels(["gemini-2.5-flash", "gemini-2.5-flash-lite"], "gemini-2.5-flash");
+    populateModels(["gemini-3.8-flash", "gemini-3.5-flash-lite"], "gemini-3.8-flash");
 
     onlineToggle.addEventListener("change", () => {
       settings.online = onlineToggle.checked;

@@ -65,7 +65,7 @@ def test_extract_text_blocked_raises_runtimeerror():
 
 
 def test_resolve_model_strips_prefix():
-    assert online_ocr._resolve_model("models/gemini-2.5-flash") == "gemini-2.5-flash"
+    assert online_ocr._resolve_model("models/gemini-3.5-flash-lite") == "gemini-3.5-flash-lite"
     assert online_ocr._resolve_model(None) == online_ocr.DEFAULT_MODEL
 
 
