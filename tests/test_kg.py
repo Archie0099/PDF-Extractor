@@ -333,6 +333,23 @@ def test_build_graph_isolates_a_failing_page(monkeypatch):
     assert g.num_nodes >= 2  # the good pages still produced a graph
 
 
+def test_facts_are_found_by_the_lighter_model_when_the_best_one_is_busy(monkeypatch):
+    from pipeline import online_ocr
+
+    asked = []
+
+    def post(url, body, key, **k):
+        asked.append(url.split("/models/")[1].split(":")[0])
+        if asked[-1] != online_ocr.BACKUP_MODEL:
+            raise kg.GeminiHTTPError("busy", code=503)
+        return {"candidates": [{"content": {"parts": [{"text": '{"entities": [], "triples": []}'}]}}]}
+
+    monkeypatch.setattr(kg, "_post_json", post)
+    monkeypatch.setattr(online_ocr, "_busy_until", {}, raising=False)
+    assert kg.extract_triples("Ann works at Acme", api_key="k")["triples"] == []
+    assert asked == [kg.DEFAULT_TRIPLE_MODEL, online_ocr.BACKUP_MODEL]
+
+
 def test_build_graph_extracts_pages_concurrently(monkeypatch):
     # Per-page Gemini calls must fan across the shared pool, not run strictly
     # sequentially - verified by observing >1 worker thread doing the work while
@@ -400,8 +417,8 @@ def test_job_to_dict_excludes_graph_and_key():
     from pipeline.jobs import Job
 
     j = Job(
-        job_id="x", filename="f", pdf_bytes=b"", mode="max", lang="en", preprocess=True,
-        binarize=False, handwriting=False, online=False, online_key="SECRETKEY",
+        job_id="x", filename="f", pdf_bytes=b"", mode="max", lang="en",
+        online=False, online_key="SECRETKEY",
         online_model="", force_ocr=False, remove_headers=True, total_pages=0,
     )
     j.knowledge_graph = kg.KnowledgeGraph()

@@ -1,27 +1,24 @@
 """Tests for pipeline.postprocess - the header/footer stripper DELETES text,
 so its safety contract is critical.
 
-Two data-safety properties this guards:
-  * Data loss: bare multi-group numeric lines (ISO dates, currency amounts,
-    numeric codes) sitting in the top/bottom band must NOT be collapsed to one
-    digit-skeleton key and stripped from every page.
-  * Confidence mapping: a surviving line must keep its OWN confidence, not a
-    removed identical-text duplicate's.
+Covers a confirmed defect:
+  * FINDING 1 (data loss): bare multi-group numeric lines (ISO dates, currency
+    amounts, numeric codes) sitting in the top/bottom band must NOT be collapsed
+    to one digit-skeleton key and stripped from every page.
 
-Plus the core safety invariants (never empty a page, only strip true running
-lines, keep numbered headings / labeled data rows, no-op on short docs).
+Plus the existing safety invariants (never empty a page, only strip true
+running lines, keep numbered headings / labeled data rows, no-op on short docs).
 """
 
 import pytest
 
 from pipeline.postprocess import (
     strip_running_headers_footers,
-    realign_line_confidences,
     _key,
 )
 
 
-# ----------------------------- data loss ------------------------------------
+# ----------------------------- FINDING 1 ------------------------------------
 def test_key_does_not_collapse_distinct_dates():
     assert _key("2026-06-01") != _key("2026-06-02")
     assert _key("2026-06-01") != _key("2026-12-31")
@@ -100,42 +97,12 @@ def test_numbered_heading_kept():
     assert _key("Section 3") != _key("Section 4")
 
 
-# -------------------------- confidence mapping ------------------------------
-def test_realign_index_mapping_for_duplicate_text_via_job_path():
-    # A page whose top "DUP" header is stripped but whose body "DUP" survives.
-    # Distinct per-page footers so the footer is NOT a running line.
-    orig_lines = [
-        {"text": "DUP", "confidence": 0.50},   # header duplicate (will be stripped)
-        {"text": "DUP", "confidence": 0.99},   # body duplicate (survives)
-        {"text": "foot one", "confidence": 0.70},
-    ]
+# ----------------------------- which lines survive ---------------------------
+def test_kept_indices_tell_identical_lines_apart():
+    # The top "DUP" is a header and goes; the "DUP" in the body stays.
     pages = ["DUP\nDUP\nfoot one", "DUP\nDUP\nfoot two", "DUP\nDUP\nfoot three"]
     cleaned, kept = strip_running_headers_footers(pages, return_kept=True)
-    assert cleaned[0] == "DUP\nfoot one"  # top header DUP gone, body DUP + footer kept
-
-    # Index-threaded mapping (what jobs.py uses): exact, even for duplicate text.
-    mapped = [orig_lines[i] for i in kept[0] if 0 <= i < len(orig_lines)]
-    assert [m["text"] for m in mapped] == cleaned[0].split("\n")
-    assert mapped[0]["confidence"] == 0.99  # survivor keeps its OWN confidence
-
-    # Prove the bug this fixes: the old text-equality matcher mis-binds the
-    # survivor to the REMOVED header's 0.50.
-    text_matched = realign_line_confidences(cleaned[0], orig_lines)
-    assert text_matched[0]["confidence"] == 0.50  # the defect we route around
-
-
-def test_realign_text_matcher_still_safe_on_unique_lines():
-    orig = [
-        {"text": "HDR", "confidence": 0.9},
-        {"text": "body", "confidence": 0.7},
-        {"text": "FTR", "confidence": 0.95},
-    ]
-    out = realign_line_confidences("body", orig)
-    assert out == [{"text": "body", "confidence": 0.7}]
-
-
-def test_realign_empty_returns_none():
-    assert realign_line_confidences("anything", []) is None
+    assert cleaned[0] == "DUP\nfoot one" and kept[0] == [1, 2]
 
 
 def test_return_kept_indices_align_with_text():
@@ -179,3 +146,15 @@ def test_sequential_bare_page_numbers_still_stripped():
     ]
     out = strip_running_headers_footers(pages)
     assert out == ["Body one alpha", "Body two bravo", "Body three charlie", "Body four delta"]
+
+
+# --- repeated is not the same as header ---
+def test_pile_of_receipts_from_one_customer_is_not_emptied():
+    pages = ["Bill no. {}\nSharma Traders\nMain Bazaar\nMonthly rent\nRs. 5,000\nPaid in cash".format(n)
+             for n in (31, 47, 52, 68)]
+    assert strip_running_headers_footers(pages) == pages
+
+
+def test_receipt_numbers_that_count_up_are_not_page_numbers():
+    pages = ["Unique text {} a\nmore text {} b\nand more {} c\n{}".format(i, i, i, 4521 + i) for i in range(5)]
+    assert all(str(4521 + i) in p for i, p in enumerate(strip_running_headers_footers(pages)))

@@ -1,17 +1,16 @@
 """Endpoint-level contract tests via FastAPI TestClient.
 
-These reuse the session-scoped ``client`` fixture (warms PaddleOCR once).
+These reuse the session-scoped ``client`` fixture .
 """
 
-import io
-
 import fitz
+import pytest
 from fastapi.testclient import TestClient
 
 
 def test_startup_survives_warmup_failure(monkeypatch):
     """If model warmup raises, the server must still boot (text-layer + Gemini
-    paths need no PaddleOCR). Build a fresh client with a poisoned warmup."""
+    paths need no OCR model). Build a fresh client with a poisoned warmup."""
     import app as appmod
 
     def boom(*a, **k):
@@ -24,14 +23,9 @@ def test_startup_survives_warmup_failure(monkeypatch):
         assert c.get("/").status_code == 200
 
 
-def test_capabilities_reports_handwriting_bool(client):
-    """The front-end gates the local-handwriting toggle on this; it must always
-    return a well-formed {"handwriting": <bool>} so a build without torch/
-    transformers disables the toggle instead of failing mid-extraction."""
-    r = client.get("/api/capabilities")
-    assert r.status_code == 200
-    body = r.json()
-    assert isinstance(body, dict) and isinstance(body.get("handwriting"), bool)
+def test_capabilities_list_the_languages(client):
+    langs = client.get("/api/capabilities").json()["languages"]
+    assert {"en", "hi"} <= {x["code"] for x in langs} and all(x["label"] for x in langs)
 
 
 def test_capabilities_online_demo_reflects_env(client, monkeypatch):
@@ -47,24 +41,16 @@ def test_capabilities_online_demo_reflects_env(client, monkeypatch):
     assert "sk-demo-not-real" not in str(body)
 
 
-def test_docx_endpoint_never_500s_on_hostile_body(client):
-    hostile_bodies = [
-        {"documents": "notalist"},
-        {},
-        {"documents": [123, "x", None]},
-        {"documents": [{"filename": "f", "pages": [{"page": 1, "source": "ocr", "text": "a\x0cb"}]}]},
-    ]
-    for body in hostile_bodies:
-        r = client.post("/api/export/docx", json=body)
-        assert r.status_code in (200, 400), f"got {r.status_code} for {body}"
+@pytest.mark.parametrize("body", [
+    {}, {"format": "docx"}, {"format": "docx", "jobs": "x"}, {"format": "docx", "jobs": []},
+    {"format": "docx", "jobs": [1, None]}, {"format": "exe", "jobs": ["a"]}, {"format": None, "jobs": ["a"]},
+])
+def test_export_refuses_odd_requests_politely(client, body):
+    assert client.post("/api/export", json=body).status_code == 400
 
-    # NaN/Infinity confidence: json.loads (Starlette) accepts bare NaN, so send a
-    # RAW body the way a hand-crafted client would (httpx's json= would reject it).
-    raw = '{"documents":[{"filename":"f","pages":[{"page":1,"source":"ocr","confidence":NaN,"text":"hi"}]}]}'
-    r = client.post("/api/export/docx", content=raw,
-                    headers={"Content-Type": "application/json"})
-    assert r.status_code in (200, 400)
-    assert r.status_code != 500
+
+def test_export_of_an_unknown_job_is_404(client):
+    assert client.post("/api/export", json={"format": "txt", "jobs": ["nope"]}).status_code == 404
 
 
 def test_page_image_dpi_is_clamped(client):
@@ -127,3 +113,18 @@ def test_normal_upload_not_blocked_by_body_limit(client):
         data={"mode": "fast", "lang": "en", "preprocess": "false"},
     )
     assert r.status_code == 200
+
+
+def test_page_does_not_promise_privacy_on_a_public_server(client, monkeypatch):
+    monkeypatch.delenv("SPACE_ID", raising=False)
+    here = client.get("/").text
+    assert "data-hosted" not in here.split("<head>")[0] and "read on this computer" in here
+    monkeypatch.setenv("SPACE_ID", "someone/some-demo")
+    there = client.get("/")
+    assert "data-hosted" in there.text.split("<head>")[0]
+    assert there.headers["content-type"].startswith("text/html") and there.headers["cache-control"] == "no-cache"
+    # Whatever only holds on a private computer is marked, and so is its counterpart.
+    for line in there.text.split("\n"):
+        if "this computer" in line:
+            assert "only-local" in line
+    assert "do not add private" in there.text.lower() and "only-hosted" in there.text

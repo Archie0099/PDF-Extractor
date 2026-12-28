@@ -4,10 +4,8 @@ Run from the project root with the venv interpreter:
 
     .venv\\Scripts\\python.exe -m pytest -q
 
-Pure-function tests (postprocess / preprocess / online_ocr / analyze / export)
-are fast and need no model load. The API tests build a FastAPI ``TestClient``
-once per session - that triggers the PaddleOCR warmup (cached weights), so the
-first API test is slow.
+Everything runs offline. The API tests share one FastAPI ``TestClient`` per
+session.
 """
 
 import os
@@ -70,7 +68,7 @@ def multipage_headers_pdf():
 
 @pytest.fixture(scope="session")
 def client():
-    """A FastAPI TestClient with app startup/shutdown run (warms PaddleOCR once)."""
+    """A FastAPI TestClient with the app's start-up run."""
     from fastapi.testclient import TestClient
     import app as appmod
 
