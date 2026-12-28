@@ -49,7 +49,7 @@ def test_all_fitz_open_calls_run_on_the_ocr_worker(client, record_fitz_threads):
     r = client.post(
         "/api/upload",
         files={"file": ("t.pdf", pdf, "application/pdf")},
-        data={"mode": "fast", "lang": "en", "preprocess": "false"},
+        data={"mode": "fast", "lang": "en"},
     )
     assert r.status_code == 200
     jid = r.json()["job_id"]

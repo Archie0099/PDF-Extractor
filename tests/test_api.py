@@ -59,7 +59,7 @@ def test_page_image_dpi_is_clamped(client):
     p.insert_text((72, 100), "Render me with a clamped dpi please.", fontsize=16)
     pdf = doc.tobytes(); doc.close()
     jid = client.post("/api/upload", files={"file": ("d.pdf", pdf, "application/pdf")},
-                      data={"mode": "fast", "preprocess": "false"}).json()["job_id"]
+                      data={"mode": "fast"}).json()["job_id"]
     # 0, negative, and absurdly-large dpi must all be clamped to a valid render.
     for dpi in (0, -5, 999999):
         r = client.get(f"/api/jobs/{jid}/pages/1/image?dpi={dpi}")
@@ -95,7 +95,7 @@ def test_oversized_request_body_rejected_413(client, monkeypatch):
     r = client.post(
         "/api/upload",
         files={"file": ("t.pdf", b"x" * 5000, "application/pdf")},
-        data={"mode": "fast", "lang": "en", "preprocess": "false"},
+        data={"mode": "fast", "lang": "en"},
     )
     assert r.status_code == 413
     assert "limit" in r.json()["detail"].lower()
@@ -110,7 +110,7 @@ def test_normal_upload_not_blocked_by_body_limit(client):
     r = client.post(
         "/api/upload",
         files={"file": ("t.pdf", pdf, "application/pdf")},
-        data={"mode": "fast", "lang": "en", "preprocess": "false"},
+        data={"mode": "fast", "lang": "en"},
     )
     assert r.status_code == 200
 

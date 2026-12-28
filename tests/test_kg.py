@@ -434,7 +434,7 @@ def _upload_and_finish(client, pdf):
     jid = client.post(
         "/api/upload",
         files={"file": ("d.pdf", pdf, "application/pdf")},
-        data={"mode": "fast", "preprocess": "false"},
+        data={"mode": "fast"},
     ).json()["job_id"]
     for _ in range(150):
         j = client.get(f"/api/jobs/{jid}").json()

@@ -1,8 +1,4 @@
-"""One test per bug found in the December 2026 review.
-
-These use only entry points that existed before the rebuild, so the same file can
-be run against the previous version to show that each test fails there.
-"""
+"""One test for each serious fault this app has had, so that none of them comes back."""
 
 import io
 import time
@@ -46,7 +42,7 @@ def scan(grey, w=612, h=792):
 
 def read(page, **kw):
     kw.setdefault("mode", "max")
-    return extract_page(page, lang="en", preprocess=True, **kw)
+    return extract_page(page, lang="en", **kw)
 
 
 LINES = ["Line {}: the committee approved item {}".format(i, 1000 + 7 * i) for i in range(1, 16)]
