@@ -58,9 +58,12 @@ from pipeline.online_ocr import (
     _API_KEY_HEADER,
     _clean_key,
     _friendly_http_error,
+    BACKUP_MODEL,
     DEFAULT_MODEL,
     RETIRED_MODELS,
     is_configured,
+    model_to_ask,
+    use_backup,
 )
 
 # ---------------------------------------------------------------------------
@@ -505,7 +508,7 @@ def extract_triples(text: str, *, api_key, model=None, timeout: float = 120) -> 
         clean = clean[:_MAX_PAGE_CHARS]
 
     api_key = _clean_key(api_key)
-    model_id = _resolve_model(model, DEFAULT_TRIPLE_MODEL)
+    model_id = model_to_ask(_resolve_model(model, DEFAULT_TRIPLE_MODEL))
     body = {
         "contents": [{"parts": [{"text": _TRIPLE_PROMPT + clean}]}],
         "generationConfig": {
@@ -513,9 +516,16 @@ def extract_triples(text: str, *, api_key, model=None, timeout: float = 120) -> 
             "responseSchema": _TRIPLE_SCHEMA,
         },
     }
-    payload = _post_json(
-        _GENERATE_URL.format(model=model_id), body, api_key, timeout=timeout
-    )
+    try:
+        payload = _post_json(
+            _GENERATE_URL.format(model=model_id), body, api_key, timeout=timeout
+        )
+    except GeminiHTTPError as err:
+        if not use_backup(model_id, err.code):
+            raise
+        payload = _post_json(
+            _GENERATE_URL.format(model=BACKUP_MODEL), body, api_key, timeout=timeout
+        )
     return _parse_triple_payload(payload)
 
 

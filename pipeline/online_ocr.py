@@ -21,6 +21,7 @@ effects.
 
 import base64
 import json
+import time
 import urllib.error
 import urllib.request
 
@@ -59,6 +60,28 @@ DEFAULT_MODEL = SUPPORTED_MODELS[0]
 # (gemini-2.5-flash gets a weaker Lite one since 1 Dec 2026). Browsers may have
 # them saved, so they are mapped to the default.
 RETIRED_MODELS = frozenset({"gemini-2.5-flash", "gemini-2.5-pro", "gemini-3.5-flash"})
+
+# The strongest free model is often overloaded (HTTP 503 "high demand") or out of
+# quota while the light one still answers. Then the light one is asked instead, and
+# straight away for the next few minutes.
+BACKUP_MODEL = "gemini-3.5-flash-lite"
+BUSY_CODES = frozenset({429, 500, 502, 503, 504})
+_BUSY_SECONDS = 600
+_busy_until = {}  # model id -> time.monotonic() until which it is not asked
+
+
+def model_to_ask(model_id: str) -> str:
+    """``model_id``, or the backup while that one is known to be overloaded."""
+    return BACKUP_MODEL if time.monotonic() < _busy_until.get(model_id, 0) else model_id
+
+
+def use_backup(model_id: str, code=None) -> bool:
+    """After a failure: is the backup worth asking? Remembers an overload."""
+    if model_id == BACKUP_MODEL or (code is not None and code not in BUSY_CODES):
+        return False
+    if code != 429:  # a used-up quota belongs to one key, an overload to everyone
+        _busy_until[model_id] = time.monotonic() + _BUSY_SECONDS
+    return True
 
 # Verbatim-transcription instruction. The online path runs for ANY page that
 # needs OCR (handwritten OR printed), so this must NOT exclude printed text -
@@ -424,7 +447,7 @@ def transcribe_image_bgr(
         )
 
     api_key = _clean_key(api_key)
-    model_id = _resolve_model(model)
+    model_id = model_to_ask(_resolve_model(model))
     prompt_text = prompt if (prompt and prompt.strip()) else DEFAULT_PROMPT
 
     image_b64, mime_type = _encode_image_b64(img_bgr)
@@ -452,13 +475,21 @@ def transcribe_image_bgr(
         },
     )
 
+    def ask_backup():
+        return transcribe_image_bgr(img_bgr, api_key=api_key, model=BACKUP_MODEL,
+                                    prompt=prompt, timeout=timeout)
+
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             raw = response.read()
     except urllib.error.HTTPError as err:
+        if use_backup(model_id, err.code):
+            return ask_backup()
         # Non-2xx: surface the API's own error message via a friendly mapping.
         raise _friendly_http_error(err) from None
     except urllib.error.URLError as err:
+        if isinstance(err.reason, TimeoutError) and use_backup(model_id):
+            return ask_backup()
         # DNS failure, connection refused, TLS error, or a socket timeout
         # (which arrives wrapped as URLError(reason=timeout)).
         raise RuntimeError(
@@ -468,6 +499,8 @@ def transcribe_image_bgr(
             .format(err.reason, timeout)
         ) from None
     except TimeoutError as err:  # bare socket timeout on some Python versions
+        if use_backup(model_id):
+            return ask_backup()
         raise RuntimeError(
             "The Gemini request timed out after {}s. Try a smaller image, a "
             "lighter model, or a longer timeout.".format(timeout)
