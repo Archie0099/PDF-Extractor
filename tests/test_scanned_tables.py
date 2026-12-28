@@ -300,7 +300,7 @@ def test_joined_unit_and_rate_on_a_scan_make_no_empty_column():
 
 @pytest.mark.parametrize("clockwise", [True, False])
 def test_spaced_number_printed_up_the_margin_is_one_number(clockwise):
-    # Found on a real form: its file number stood sideways and came out one digit a line.
+    # Many forms carry their file number sideways in the margin.
     import cv2
 
     from pipeline.ocr_engine import engine

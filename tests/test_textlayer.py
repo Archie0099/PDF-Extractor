@@ -216,7 +216,7 @@ def test_tick_boxes_are_shown_as_ticked_or_not():
     assert lines == ["[x] I agree to the terms of this loan", "[ ] Send me marketing messages please"]
 
 
-# --- cases seen on real documents ---
+# --- pictures beside typed text, small and coloured print ---
 def _picture_of(text, pt=11, dpi=200, w=None):
     """A tightly cropped picture of one line of print."""
     from PIL import Image, ImageDraw, ImageFont
@@ -331,7 +331,7 @@ def test_a_row_of_digits_is_not_taken_for_a_ruled_line(text, pt):
     assert left is not None and left.area.contains(fitz.Rect(64, 302, 56 + w, 298 + h))
 
 
-# --- cases seen on real documents ---
+# --- marks, banners, tight tables, columns ---
 def test_every_mark_on_the_page_is_read_once_one_is_found():
     # The big mark was noticed, and only its surroundings were read: the small line under
     # a logo and a lone digit further down were lost without a word.
@@ -455,7 +455,7 @@ def test_pale_part_of_a_scan_with_a_little_hidden_text_is_read():
 
 @pytest.mark.parametrize("gap", [2.2, 3, 3.6, 5])
 def test_double_borders_and_shaded_titles_need_no_ocr(monkeypatch, gap):
-    # Seen on real CVs: every boxed section was sent to OCR for its double border.
+    # Boxed sections with a double border are common, and hold nothing to read.
     from pipeline import extractor
 
     monkeypatch.setattr(extractor.engine, "read_page", lambda *a, **k: pytest.fail("OCR was run"))

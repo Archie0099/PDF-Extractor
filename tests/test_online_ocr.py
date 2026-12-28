@@ -124,8 +124,8 @@ def test_limit_that_does_not_clear_is_a_quota_error(monkeypatch):
 
 @pytest.mark.parametrize("code", [503, 429, 408])
 def test_lighter_model_steps_in_when_the_best_one_is_busy(monkeypatch, code):
-    # Seen on the live site: the best free model refused every request for half an hour
-    # ("high demand") while the lighter one answered in seconds.
+    # The best free model is often refused ("high demand") while the lighter one answers
+    # within seconds.
     seen, told = _script(monkeypatch, _fail(code), _reply("ok"), _reply("again")), []
     monkeypatch.setattr(online_ocr, "_RETRY_WAITS", (60.0,))  # it must not wait first
     ask = lambda: online_ocr.transcribe_jpeg(b"x", api_key="k", on_backup=lambda: told.append(1))
@@ -173,7 +173,7 @@ def test_no_sampling_settings_are_sent():
     assert "temperature" not in str(online_ocr._build_request_body("x", "image/jpeg", "p"))
 
 
-# --- cases seen on real documents ---
+# --- replies that were cut off, keys in messages ---
 def test_reply_that_was_cut_off_is_not_taken_for_a_whole_page():
     cut = {"candidates": [{"finishReason": "MAX_TOKENS", "content": {"parts": [{"text": "Agreement cl"}]}}]}
     with pytest.raises(RuntimeError, match="stopped before the end"):

@@ -659,7 +659,7 @@ def test_half_characters_from_a_broken_pdf_do_no_harm(client, monkeypatch):
     assert r.status_code == 200 and r.json()["text"] == "a " + chr(0xFFFD) + " b"
 
 
-# --- cases seen on real documents ---
+# --- headers, added rows and corrections together ---
 BOOK = "ANNUAL REPORT OF THE BOARD"
 
 

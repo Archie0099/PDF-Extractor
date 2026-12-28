@@ -1,13 +1,10 @@
 """Tests for pipeline.postprocess - the header/footer stripper DELETES text,
 so its safety contract is critical.
 
-Covers a confirmed defect:
-  * FINDING 1 (data loss): bare multi-group numeric lines (ISO dates, currency
-    amounts, numeric codes) sitting in the top/bottom band must NOT be collapsed
-    to one digit-skeleton key and stripped from every page.
-
-Plus the existing safety invariants (never empty a page, only strip true
-running lines, keep numbered headings / labeled data rows, no-op on short docs).
+  * Bare numeric lines (dates, amounts, codes) at the top or bottom of a page
+    differ from page to page and must not be taken for one repeating line.
+  * A page is never emptied, only true running lines go, numbered headings and
+    labelled rows stay, and short documents are left alone.
 """
 
 import pytest
@@ -18,7 +15,7 @@ from pipeline.postprocess import (
 )
 
 
-# ----------------------------- FINDING 1 ------------------------------------
+# --- dates, amounts and codes are not page numbers ---
 def test_key_does_not_collapse_distinct_dates():
     assert _key("2026-06-01") != _key("2026-06-02")
     assert _key("2026-06-01") != _key("2026-12-31")
@@ -55,7 +52,7 @@ def test_bare_currency_footer_is_not_stripped():
     assert all("ACME LTD" not in c for c in out)
 
 
-# ------------------- page numbers STILL collapse (no regression) ------------
+# --- page numbers are recognised ---
 @pytest.mark.parametrize("a,b", [
     ("Page 1", "Page 2"),
     ("Page 1 of 10", "Page 7 of 10"),

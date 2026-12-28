@@ -143,7 +143,7 @@ def test_large_print_is_not_cut_short():
     assert "Science" in text and "Ludhiana" in text and "48213" in text
 
 
-# --- cases seen on real documents ---
+# --- sheets of digits, long pictures, tilted receipts ---
 def drawn(rows, xs, size=30, w=1240, h=1754, dy=60, y=120):
     from PIL import Image, ImageDraw, ImageFont
 
@@ -211,7 +211,7 @@ def test_long_tilted_receipt_keeps_every_row():
     assert [i for i in range(100, 144) if text.count("Row {}".format(i)) != 1] == []
 
 
-# --- cases seen on real documents ---
+# --- charts, sheets on their side, codes with the letter O ---
 def chart(label="Yield in quintals per hectare of land"):
     """A bar chart: figures and names the right way up, one long label on its side."""
     img = drawn([["40", "55", "61", "33"]], [225, 415, 605, 795], size=28, w=1000, h=700, y=200)
