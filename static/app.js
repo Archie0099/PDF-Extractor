@@ -91,7 +91,7 @@
   function explain(message) {
     const d = String(message || "");
     if (/^corrupt/i.test(d)) return "This file is damaged or is not a PDF or picture, so it could not be opened.";
-    if (/job not found/i.test(d)) return "The app has let go of this file (it was restarted, or the file sat unused for two hours). Add it again to continue.";
+    if (/job not found/i.test(d)) return "The app has let go of this file (it was restarted, or the page had been closed for too long). Add it again to continue.";
     return d;
   }
 

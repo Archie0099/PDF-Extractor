@@ -406,6 +406,7 @@ class JobManager:
         self._jobs: dict = {}
         self._lock = threading.Lock()
         self._last_sweep = 0.0
+        self.ttl = JOB_TTL_SECONDS  # how long a file outlives its closed tab
         self._clients: dict = {}  # client id -> list of queues (one per open stream)
 
     # --- retention -----------------------------------------------------------
@@ -417,7 +418,7 @@ class JobManager:
     def _evict_locked(self, now: float) -> None:
         self._last_sweep = now
         for jid in [j.job_id for j in self._jobs.values()
-                    if self._is_evictable(j) and now - j.last_access > JOB_TTL_SECONDS]:
+                    if self._is_evictable(j) and now - j.last_access > self.ttl]:
             del self._jobs[jid]
         idle = sorted((j for j in self._jobs.values() if self._is_evictable(j)),
                       key=lambda j: j.last_access)
@@ -426,6 +427,11 @@ class JobManager:
             job = idle.pop(0)
             total -= len(job.pdf_bytes)
             del self._jobs[job.job_id]
+
+    def sweep(self) -> None:
+        """Drop what has been idle for too long, without waiting for a request."""
+        with self._lock:
+            self._evict_locked(time.monotonic())
 
     # --- basic operations ----------------------------------------------------
     def create_job(self, filename: str, data: bytes, *, password: str = "", **options) -> Job:

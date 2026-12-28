@@ -23,7 +23,7 @@ from fastapi.staticfiles import StaticFiles
 
 from pipeline import export, searchable
 from pipeline.intake import PasswordNeeded
-from pipeline.jobs import WORKER, manager
+from pipeline.jobs import JOB_TTL_SECONDS, WORKER, manager
 from pipeline.ocr_engine import DEFAULT_LANG, LANGUAGES, engine
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -32,6 +32,11 @@ INDEX_HTML = STATIC_DIR / "index.html"
 
 # Larger uploads are refused before they are read into memory.
 MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+
+# On the public demo, strangers' files go soon after their page is closed, even if
+# nobody else comes by. The page says so: change both together.
+PUBLIC_TTL_SECONDS = 30 * 60
+SWEEP_SECONDS = 60
 
 # asyncio only keeps weak references to tasks; hold them until they finish.
 _BG_TASKS: set = set()
@@ -58,8 +63,22 @@ async def _lifespan(_app):
         except Exception:
             pass
 
+    async def sweep() -> None:
+        while True:
+            await asyncio.sleep(SWEEP_SECONDS)
+            manager.sweep()
+
     _spawn(warm())
-    yield
+    if not os.environ.get("SPACE_ID"):
+        yield
+        return
+    manager.ttl = PUBLIC_TTL_SECONDS
+    sweeper = _spawn(sweep())
+    try:
+        yield
+    finally:
+        sweeper.cancel()
+        manager.ttl = JOB_TTL_SECONDS
 
 
 app = FastAPI(title="Local PDF Extractor", lifespan=_lifespan)
