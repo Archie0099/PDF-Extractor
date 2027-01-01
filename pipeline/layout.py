@@ -166,9 +166,11 @@ def _looks_like_columns(left, right, lh) -> bool:
     both_wide = len(left) / len(rl) >= 1.8 and len(right) / len(rr) >= 1.6
     both_numbered = all(sum(1 for r in rows if _NUMBERED.match(min(r, key=lambda f: f.x0).text)) > 0.7 * len(rows)
                         for rows in (rl, rr))
-    # Figures printed in a little lower than the names they belong to are no table by themselves.
-    if both_wide and _is_table_by_itself(rl) and _is_table_by_itself(rr) or both_numbered:
-        shift = _all_shifted([f.yc for f in fl], [f.yc for f in fr])
+    # A form that was filled in a little too low looks the same. Cutting it in two would part
+    # every amount from its name, so two tables have to stand nearly half a line apart.
+    two_tables = both_wide and _is_table_by_itself(rl) and _is_table_by_itself(rr)
+    if two_tables or both_numbered:
+        shift = _all_shifted([f.yc for f in fl], [f.yc for f in fr], 0.22 if both_numbered else _APART)
         # Each table is level in itself. In a form every value is off its label.
         uneven = [max(f.yc for f in r) - min(f.yc for f in r) for r in rl + rr if len(r) > 1]
         if shift and (not uneven or _median(uneven) < 0.5 * shift):
@@ -195,17 +197,22 @@ _NUMBERED = re.compile(r"\(?\d{1,3}[.)](?!\d)")
 
 
 def _is_table_by_itself(rows) -> bool:
-    """Do most rows have a name and end in a figure? Names differ, units ("kg") repeat."""
+    """Do most rows have a name and a figure behind it? Names differ, units ("kg") repeat."""
     names = []
     for row in rows:
-        words = [f.text for f in row if sum(ch.isalpha() for ch in f.text) > 2 and not _NUMBERISH.match(f.text)]
-        if words and _NUMBERISH.match(max(row, key=lambda f: f.x1).text):
-            names.append(words[0])
+        figure = [bool(_NUMBERISH.match(f.text)) for f in row]
+        name = next((i for i, f in enumerate(row) if not figure[i] and sum(ch.isalpha() for ch in f.text) > 2), None)
+        if name is not None and any(figure[name:]):
+            names.append(row[name].text)
     return len(names) > 0.7 * len(rows) and len(set(names)) > 2
 
 
-def _all_shifted(ya, yb) -> float:
-    """By how much two sets of lines with the same spacing stand between each other, or 0."""
+_APART = 0.38  # share of the line spacing
+
+
+def _all_shifted(ya, yb, least) -> float:
+    """By how much two sets of lines with the same spacing stand between each other, or 0 if
+    it is less than the share ``least`` of that spacing."""
     if min(len(ya), len(yb)) < 4:
         return 0.0
     pa, pb = (_median([b - a for a, b in zip(ys, ys[1:])]) for ys in (ya, yb))
@@ -216,7 +223,7 @@ def _all_shifted(ya, yb) -> float:
     shifts = [s for s in (min((abs(y - b) for b in yb)) for y in ya) if s <= 0.6 * pitch]
     usual = _median(shifts)
     same = sum(1 for s in shifts if abs(s - usual) <= 0.12 * pitch)
-    return usual if len(shifts) >= 4 and usual >= 0.22 * pitch and same >= 0.8 * len(shifts) else 0.0
+    return usual if len(shifts) >= 4 and usual >= least * pitch and same >= 0.8 * len(shifts) else 0.0
 
 
 def _flows(pieces, fill) -> bool:

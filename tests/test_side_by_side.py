@@ -151,7 +151,7 @@ def test_tilt_of_two_lists_is_that_of_the_print(seed, shift, tilt):
     assert text_of(tilted_scan(page, 200, tilt)) == ["".join(t.split()) for t in one + two]
 
 
-@pytest.mark.parametrize("seed,shift,tilt", [(7, 0.7, -1.4), (9, 0.3, -0.7)])
+@pytest.mark.parametrize("seed,shift,tilt", [(7, 0.55, -1.4), (9, 0.45, -0.7)])
 def test_tilt_of_two_tables_is_that_of_the_print(seed, shift, tilt):
     page, one, two = two_tables(seed, shift)
     lines = text_of(tilted_scan(page, 200, tilt))
@@ -168,7 +168,7 @@ def test_rubbish_instead_of_print_does_not_change_the_tilt():
         assert measure_skew(quads, [crop() for _ in quads]) == measure_skew(quads)
 
 
-@pytest.mark.parametrize("shift,tilt", [(0.3, None), (0.5, None), (0.65, None), (0.5, 0)])
+@pytest.mark.parametrize("shift,tilt", [(0.42, None), (0.5, None), (0.58, None), (0.5, 0)])
 def test_tables_with_as_many_rows_that_are_not_level_stay_apart(shift, tilt):
     r = random.Random(4)
     page, rows = fitz.open().new_page(), []
@@ -179,6 +179,25 @@ def test_tables_with_as_many_rows_that_are_not_level_stay_apart(shift, tilt):
             for end, t in zip(ends, rows[-1][1:]):
                 right(page, end, 100 + down + i * 13, t, 9)
     lines = text_of(page if tilt is None else tilted_scan(page, 200, tilt))
+    for row in rows:
+        assert "".join("".join(row).split()) in lines, row
+
+
+@pytest.mark.parametrize("last", ["remarks", "date"])
+@pytest.mark.parametrize("shift,lengths", [(0.42, (8, 8)), (0.5, (6, 9)), (0.57, (9, 7))])
+def test_tables_that_end_in_words_stay_apart_too(shift, lengths, last):
+    r = random.Random(7)
+    notes = ["paid", "as agreed", "short 2 bags", "see note 4", "returned", "by hand"]
+    page, rows = fitz.open().new_page(), []
+    for x, end, note, down, n in ((40, 190, 205, 0, lengths[0]), (315, 460, 475, shift * 13, lengths[1])):
+        for i in range(n):
+            y = 100 + down + i * 13
+            rows.append([r.choice(GOODS), "{:,.2f}".format(r.uniform(100, 99999)),
+                         r.choice(notes) if last == "remarks" else "{:02d}-11-2026".format(r.randint(1, 28))])
+            page.insert_text((x, y), rows[-1][0], fontsize=9)
+            right(page, end, y, rows[-1][1], 9)
+            page.insert_text((note, y), rows[-1][2], fontsize=9)
+    lines = text_of(page)
     for row in rows:
         assert "".join("".join(row).split()) in lines, row
 
@@ -200,6 +219,50 @@ def test_figures_printed_in_lower_stay_with_their_item(down, empty, unit):
         for end, t in zip((320, 430), figures):
             right(page, end, y + down, t, 9)
     lines = text_of(page)
+    for row in rows:
+        assert "".join("".join(row).split()) in lines, row
+
+
+FORMS = {"unit": (["No", "Item", "Code"], [45, 70, 205], ["Unit", "Qty", "Amount"], [265, 330, 430]),
+         "marks": (["Subject", "Max"], [45, 205], ["In words", "Marks"], [270, 405]),
+         "party": (["Item", "Rate"], [45, 205], ["Party", "Amount"], [290, 430]),
+         "person": (["Name", "Age"], [45, 210], ["Village", "Amount"], [270, 405])}
+
+
+@pytest.mark.parametrize("kind", list(FORMS))
+@pytest.mark.parametrize("down,scanned", [(4.5, False), (-4.5, False), (5.5, False), (4.5, True)])
+def test_form_filled_in_too_low_with_words_and_figures_stays_whole(kind, down, scanned):
+    r = random.Random(3)
+    printed, left, filled, right_ = FORMS[kind]
+    words = {"Unit": ["bags", "box", "roll", "pcs"], "In words": ["sixty two", "forty", "ninety one", "fifty"],
+             "Party": ["Sample Mills", "Gill Stores", "City Depot", "Cash sale"], "Village": ["Rajpura", "Patiala", "Nabha", "Samana"]}
+    page, rows = fitz.open().new_page(), []
+    page.insert_text((200, 50), "SAMPLE REGISTER", fontsize=14)
+    for x, t in zip(left + right_, printed + filled):
+        page.insert_text((x, 80), t, fontsize=10)
+    for i in range(9):
+        row = [str(i + 1)] if kind == "unit" else []
+        row += [GOODS[i], str(r.randint(100, 999))] + [r.choice(words[filled[0]])] + [str(r.randint(20, 999)) for _ in filled[1:]]
+        rows.append(row)
+        for x, t in zip(left + right_, row):
+            page.insert_text((x, 102 + 18 * i + (down if x in right_ else 0)), t, fontsize=10)
+    lines = text_of(tilted_scan(page, 200, 0.5) if scanned else page)
+    for row in rows:
+        assert "".join("".join(row).split()) in lines, row
+
+
+@pytest.mark.parametrize("climb,columns", [(2, 4), (-2, 4), (1.5, 4), (1, 2)])
+def test_words_that_climb_do_not_tilt_the_page(climb, columns):
+    """As many people write by hand: every word goes up a little, and the rows are level."""
+    r = random.Random(5)
+    page, rows = fitz.open().new_page(), []
+    for i in range(11):
+        row = [GOODS[i % 9], "{:,.2f}".format(r.uniform(100, 99999)), "{:,.2f}".format(r.uniform(100, 99999)), str(r.randint(100, 999))]
+        rows.append([row[0], row[1]] if columns == 2 else row)
+        for x, t in zip((45, 480) if columns == 2 else (45, 230, 360, 500), rows[-1]):
+            at = fitz.Point(x, 100 + 19 * i)
+            page.insert_text(at, t, fontsize=11, morph=(at + (fitz.get_text_length(t, fontsize=11) / 2, 0), fitz.Matrix(climb + r.uniform(-0.3, 0.3))))
+    lines = text_of(tilted_scan(page, 200, 0.6))
     for row in rows:
         assert "".join("".join(row).split()) in lines, row
 

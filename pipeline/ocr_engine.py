@@ -329,14 +329,37 @@ def _merge_overlap(old, new, axis, lo, hi):
     return old[keep_old], new[keep_new]
 
 
-def measure_skew(quads: np.ndarray, crops=()) -> float:
+def measure_skew(quads: np.ndarray, crops=(), texts=()) -> float:
     """Tilt in degrees, measured from the detected lines themselves, so page shape and
-    white space cannot influence it. ``crops`` are the pictures of the lines.
+    white space cannot influence it. ``crops`` are the pictures of the lines, ``texts``
+    what was read in them.
 
     The rows across the page say it, unless the print inside the lines knows better: two
     lists side by side that are not level look like the rows of a tilted page."""
     rows, (printed, spread) = _skew_of_rows(quads), _skew_of_print(quads, crops)
-    return rows if printed is None or abs(rows - printed) <= spread else printed
+    if printed is None or abs(rows - printed) <= spread:
+        return rows
+    # Words written by hand often climb or sink while their rows are level. Where there are
+    # figures to lose, the rows have to hold together at the tilt of the print as well.
+    figures = sum(1 for t in texts if _FIGURE.fullmatch(t))
+    if figures > 0.2 * len(texts) and _in_rows(quads, printed) < 0.5 * _in_rows(quads, rows):
+        return rows
+    return printed
+
+
+_FIGURE = re.compile(r"[^A-Za-z]*\d[^A-Za-z]*")
+
+
+def _in_rows(quads: np.ndarray, angle: float) -> float:
+    """How many pairs of boxes stand in one row at this tilt, or nearly this."""
+    w, h = _side_lengths(quads)
+    flat = np.flatnonzero(w > 0.8 * h)[:400]
+    centre, height = quads[flat].mean(axis=1), float(np.median(h[flat])) if len(flat) else 1.0
+    a, b = np.triu_indices(len(flat), 1)
+    dx, dy = (centre[b] - centre[a]).T
+    dx, dy = dx[np.abs(dx) > 2 * height], dy[np.abs(dx) > 2 * height]
+    return max(float(np.exp(-((dy - dx * np.tan(np.radians(angle + d))) / (0.15 * height)) ** 2).sum())
+               for d in (-0.1, -0.05, 0.0, 0.05, 0.1))
 
 
 def _heads_and_feet(crop: np.ndarray) -> np.ndarray:
@@ -364,10 +387,10 @@ def _heads_and_feet(crop: np.ndarray) -> np.ndarray:
     return np.array(out).reshape(-1, 3)
 
 
-# The print has a say if most of its characters stand in line (a share of their pairs). In
-# handwriting and Arabic script fewer do, and only a page full of them can be trusted.
-_IN_LINE, _IN_LINE_OF_MANY = 0.55, 0.35
-_FEW_PAIRS, _MANY_PAIRS = 60, 1000
+# Only even, typed print has a say: this share of the pairs of its characters stands in line.
+# Words written by hand climb or sink a little, however level their rows are.
+_IN_LINE = 0.59
+_FEW_PAIRS = 60
 _FEW_IN_PART = 20  # a strip or a third of the page with fewer pairs has no say
 
 
@@ -413,8 +436,7 @@ def _skew_of_print(quads: np.ndarray, crops) -> tuple:
         # A long way counts for more: it tells the angle better.
         good = dx * np.exp(-((dy - dx * s) / (0.06 * size)) ** 2)
         strips[:, i], thirds[:, i] = np.bincount(strip, good, 5), np.bincount(third, good, 3)
-    enough = (_IN_LINE if len(dx) < _MANY_PAIRS else _IN_LINE_OF_MANY) * dx.sum()
-    if thirds.sum(axis=0).max() < enough:
+    if thirds.sum(axis=0).max() < _IN_LINE * dx.sum():
         return None, 0.0
     strips, thirds = (angles[part[np.bincount(where, minlength=len(part)) >= _FEW_IN_PART].argmax(axis=1)]
                       for part, where in ((strips, strip), (thirds, third)))
@@ -756,7 +778,7 @@ class OCREngine:
         read, sideways = (([(t, 1.0) for t in reader(crops)], {}) if reader else
                           self._read_lines(crops, lang, fast))
 
-        page.skew = measure_skew(quads, crops)
+        page.skew = measure_skew(quads, crops, [text for text, _ in read])
         a = np.radians(-page.skew)
         rot = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
         centre = np.array([page.width / 2.0, page.height / 2.0])
