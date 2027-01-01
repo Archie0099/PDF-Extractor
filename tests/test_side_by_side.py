@@ -254,6 +254,19 @@ def test_form_filled_in_too_low_with_words_and_figures_stays_whole(kind, down, p
 
 
 @pytest.mark.parametrize("down", [0, 4, 6])
+@pytest.mark.parametrize("paid", ["{}) Rs. 6734", "{}) 40,485.34", "{}) 228 bags"])
+def test_numbered_form_with_numbered_payments_stays_whole(down, paid):
+    page, rows = fitz.open().new_page(), []
+    for i in range(9):
+        rows.append(["{}. {}".format(i + 1, GOODS[i]), paid.format(i + 1)])
+        page.insert_text((45, 100 + 14 * i), rows[-1][0], fontsize=9)
+        page.insert_text((300, 100 + 14 * i + down), rows[-1][1], fontsize=9)
+    lines = text_of(page)
+    for row in rows:
+        assert "".join("".join(row).split()) in lines, row
+
+
+@pytest.mark.parametrize("down", [0, 4, 6])
 def test_numbered_form_with_numbered_instalments_stays_whole(down):
     page, rows = fitz.open().new_page(), []
     for i in range(9):

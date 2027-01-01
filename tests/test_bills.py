@@ -135,7 +135,7 @@ def test_heading_over_two_columns_does_not_join_them():
     assert [r for r in got if r in ROWS] == ROWS
 
 
-@pytest.mark.parametrize("font", ["arial.ttf", "verdana.ttf", "tahoma.ttf"])
+@pytest.mark.parametrize("font", ["arial.ttf", "verdana.ttf", "tahoma.ttf", "cour.ttf", "consola.ttf"])
 @pytest.mark.parametrize("quantity", [True, False])
 def test_names_of_two_words_stay_in_one_column(font, quantity):
     import os

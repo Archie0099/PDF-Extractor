@@ -185,13 +185,15 @@ def _looks_like_columns(left, right, lh) -> bool:
 
 
 _NUMBERED = re.compile(r"\(?(\d{1,3})[.)](?!\d)")
+_AMOUNT = re.compile(r"(?<![\w-])\d[\d,.]*(?![\w-])")  # "Rs. 6734" and "228 bags", not "PR-126"
 
 
 def _counts_up(rows) -> bool:
     """Is this a plain numbered list: 1, 2, 3 at the start of its rows, and no amounts?"""
     found = [_NUMBERED.match(min(r, key=lambda f: f.x0).text) for r in rows]
     numbers = [int(m[1]) for m in found if m]
-    amounts = sum(1 for r in rows if any(_NUMBERISH.match(f.text) for f in sorted(r, key=lambda f: f.x0)[1:]))
+    amounts = sum(1 for r in rows if any(_NUMBERISH.match(f.text) for f in sorted(r, key=lambda f: f.x0)[1:])
+                  or any(_AMOUNT.search(_NUMBERED.sub("", f.text, count=1)) for f in r))
     return len(numbers) > 0.7 * len(rows) and amounts < 0.2 * len(rows) and \
         sum(1 for a, b in zip(numbers, numbers[1:]) if b == a + 1) >= 0.7 * (len(numbers) - 1)
 
@@ -734,8 +736,11 @@ def _reaching_across(rows, spans, across, lh):
     edges = sorted({v for a, b, _ in apart for v in (a.x1, b.x0)})
     for x in [(p + q) / 2 for p, q in zip(edges, edges[1:])]:
         here = [(b, n) for a, b, n in apart if a.x1 <= x <= b.x0]
-        # "Bank charges" and "Cash sale": a space between words is no column, even in line.
-        if len(here) < 2 or _median([b.x0 - a.x1 for a, b, n in apart if a.x1 <= x <= b.x0]) < 0.5 * lh:
+        # "Bank charges" and "Cash sale": a space between words is no column, even in line. It
+        # is narrow, and as wide in one row as in the next.
+        gaps = [b.x0 - a.x1 for a, b, n in apart if a.x1 <= x <= b.x0]
+        if len(here) < 2 or _median(gaps) < 0.5 * lh or \
+                _median(gaps) < lh and _in_line(gaps, 0.05 * lh) >= 0.8 * len(gaps):
             continue
         right = [b for b, _ in here]
         over = {id(c): n for n, r in enumerate(rows) for c in r if id(c) not in across and c.x0 < x < c.x1}
