@@ -1,11 +1,5 @@
-"""Tests for pipeline.postprocess - the header/footer stripper DELETES text,
-so its safety contract is critical.
-
-  * Bare numeric lines (dates, amounts, codes) at the top or bottom of a page
-    differ from page to page and must not be taken for one repeating line.
-  * A page is never emptied, only true running lines go, numbered headings and
-    labelled rows stay, and short documents are left alone.
-"""
+"""Headers, footers and page numbers that repeat are taken out, and nothing else: dates,
+amounts, numbered headings and short documents stay as they are."""
 
 import pytest
 
@@ -48,7 +42,7 @@ def test_bare_currency_footer_is_not_stripped():
     for original, cleaned in zip(pages, out):
         amount = original.split("\n")[-1]
         assert amount in cleaned, f"distinct amount {amount!r} was wrongly stripped"
-    # The genuinely-constant header "ACME LTD" SHOULD still be stripped.
+    # The header itself still goes.
     assert all("ACME LTD" not in c for c in out)
 
 
@@ -72,29 +66,29 @@ def test_running_page_numbers_and_constant_banner_are_stripped():
     ]
     out = strip_running_headers_footers(pages)
     joined = "\n".join(out)
-    assert "JOURNAL OF THINGS" not in joined        # constant banner stripped
-    assert "Page 1" not in joined and "Page 4" not in joined  # page numbers stripped
-    assert "Unique body of page three charlie" in joined      # body kept
+    assert "JOURNAL OF THINGS" not in joined        # the header
+    assert "Page 1" not in joined and "Page 4" not in joined  # the page numbers
+    assert "Unique body of page three charlie" in joined
 
 
-# ----------------------------- safety invariants ----------------------------
+# --- what has to stay ---
 def test_never_empties_a_page():
     pages = ["SAME\nSAME\nSAME"] * 3
     out = strip_running_headers_footers(pages)
-    assert all(c.strip() for c in out)  # no page reduced to nothing
+    assert all(c.strip() for c in out)  # no page is empty
 
 
 def test_noop_under_min_pages():
-    pages = ["HDR\nbody\nFTR", "HDR\nother\nFTR"]  # only 2 pages
+    pages = ["HDR\nbody\nFTR", "HDR\nother\nFTR"]  # only two pages
     assert strip_running_headers_footers(pages) == pages
 
 
 def test_numbered_heading_kept():
-    # "Section 3" must never be collapsed with "Section 4" and stripped.
+    # "Section 3" and "Section 4" are not the same line.
     assert _key("Section 3") != _key("Section 4")
 
 
-# ----------------------------- which lines survive ---------------------------
+# --- which lines are left ---
 def test_kept_indices_tell_identical_lines_apart():
     # The top "DUP" is a header and goes; the "DUP" in the body stays.
     pages = ["DUP\nDUP\nfoot one", "DUP\nDUP\nfoot two", "DUP\nDUP\nfoot three"]
@@ -114,11 +108,9 @@ def test_return_kept_indices_align_with_text():
         assert [orig_lines[i] for i in k] == c.split("\n")
 
 
-# --------- distinct bare-integer DATA vs sequential page numbers -------------
+# --- single numbers: data or page numbers ---
 def test_distinct_bare_integer_footer_is_preserved():
-    # Distinct per-page bare integers (measurements / IDs / amounts) sitting in a
-    # footer band must NOT be collapsed to one '#' key and stripped from every
-    # page. Only NEAR-SEQUENTIAL values (real page numbers) are collapsed.
+    # A different number at the foot of each page. It does not count up, so it is data.
     pages = [
         "REPORT\nSample A analyzed\n4521",
         "REPORT\nSample B analyzed\n7830",
@@ -128,13 +120,12 @@ def test_distinct_bare_integer_footer_is_preserved():
     out = strip_running_headers_footers(pages)
     joined = "\n".join(out)
     for v in ("4521", "7830", "6014", "9902"):
-        assert v in joined            # the distinct numeric data survived
-    assert "REPORT" not in joined     # the true running header is still stripped
+        assert v in joined
+    assert "REPORT" not in joined     # the header
 
 
 def test_sequential_bare_page_numbers_still_stripped():
-    # Regression guard: the value-aware gate must NOT stop genuine page-number
-    # stripping - bare 1,2,3,4 (no "Page" word) are near-sequential -> removed.
+    # 1, 2, 3, 4 without the word "page" are page numbers.
     pages = [
         "ACME\nBody one alpha\n1",
         "ACME\nBody two bravo\n2",

@@ -1,7 +1,4 @@
-"""Endpoint-level contract tests via FastAPI TestClient.
-
-These reuse the session-scoped ``client`` fixture .
-"""
+"""The web addresses of the app."""
 
 import fitz
 import pytest
@@ -9,16 +6,15 @@ from fastapi.testclient import TestClient
 
 
 def test_startup_survives_warmup_failure(monkeypatch):
-    """If model warmup raises, the server must still boot (text-layer + Gemini
-    paths need no OCR model). Build a fresh client with a poisoned warmup."""
+    """The app starts even if the reading model cannot be loaded: typed pages and Gemini do not
+    need it."""
     import app as appmod
 
     def boom(*a, **k):
         raise RuntimeError("simulated warmup failure")
 
     monkeypatch.setattr(appmod.engine, "warmup", boom)
-    # TestClient(...) as a context manager runs the startup event; it must not
-    # raise even though warmup is now guaranteed to fail.
+    # TestClient runs the start-up, which fails to load the model here.
     with TestClient(appmod.app) as c:
         assert c.get("/").status_code == 200
 
@@ -29,15 +25,13 @@ def test_capabilities_list_the_languages(client):
 
 
 def test_capabilities_online_demo_reflects_env(client, monkeypatch):
-    """online_demo must mirror whether a shared demo key (DEMO_GEMINI_KEY) is
-    configured, so the front-end only offers keyless online OCR when the server
-    can actually supply a key. The key value itself is never exposed."""
+    """The page offers Gemini without a key only if the server has one (DEMO_GEMINI_KEY). The
+    key itself is never sent."""
     monkeypatch.delenv("DEMO_GEMINI_KEY", raising=False)
     assert client.get("/api/capabilities").json().get("online_demo") is False
     monkeypatch.setenv("DEMO_GEMINI_KEY", "sk-demo-not-real")
     body = client.get("/api/capabilities").json()
     assert body.get("online_demo") is True
-    # the endpoint never leaks the key value
     assert "sk-demo-not-real" not in str(body)
 
 
@@ -54,18 +48,18 @@ def test_export_of_an_unknown_job_is_404(client):
 
 
 def test_page_image_dpi_is_clamped(client):
-    # Upload a born-digital page so there's something to render.
+    # A page to draw
     doc = fitz.open(); p = doc.new_page()
     p.insert_text((72, 100), "Render me with a clamped dpi please.", fontsize=16)
     pdf = doc.tobytes(); doc.close()
     jid = client.post("/api/upload", files={"file": ("d.pdf", pdf, "application/pdf")},
                       data={"mode": "fast"}).json()["job_id"]
-    # 0, negative, and absurdly-large dpi must all be clamped to a valid render.
+    # Strange sizes are brought back to a sensible one.
     for dpi in (0, -5, 999999):
         r = client.get(f"/api/jobs/{jid}/pages/1/image?dpi={dpi}")
         assert r.status_code == 200
         assert r.content[:4] == b"\x89PNG"
-    # Out-of-range page -> 404, not 500.
+    # A page that does not exist
     assert client.get(f"/api/jobs/{jid}/pages/999/image").status_code == 404
 
 
@@ -73,7 +67,7 @@ def test_unknown_job_endpoints_404(client):
     assert client.get("/api/jobs/nope").status_code == 404
     assert client.get("/api/jobs/nope/pages/1/image").status_code == 404
     assert client.post("/api/jobs/nope/cancel").status_code == 404
-    # delete is idempotent -> always 200
+    # Deleting twice is no error.
     assert client.delete("/api/jobs/nope").status_code == 200
 
 
@@ -87,8 +81,7 @@ def test_upload_rejects_online_without_key(client):
 
 
 def test_oversized_request_body_rejected_413(client, monkeypatch):
-    # A request whose Content-Length exceeds the cap is rejected early (413),
-    # before the body is buffered. Shrink the cap so a tiny body trips it.
+    # Refused by its announced size, before it is received. A small limit will do here.
     import app as appmod
 
     monkeypatch.setattr(appmod, "MAX_UPLOAD_BYTES", 10)
@@ -102,7 +95,7 @@ def test_oversized_request_body_rejected_413(client, monkeypatch):
 
 
 def test_normal_upload_not_blocked_by_body_limit(client):
-    # Sanity: a normal small upload passes the body-size middleware (no false 413).
+    # A small file still passes.
     doc = fitz.open()
     p = doc.new_page()
     p.insert_text((72, 100), "Some real text-layer content here alpha bravo 123.", fontsize=14)

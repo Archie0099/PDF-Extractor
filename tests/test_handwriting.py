@@ -1,10 +1,4 @@
-"""Tests for pipeline.handwriting engine load/error semantics.
-
-Regression: a TRANSIENT model-load failure (network drop / partial HF download)
-must NOT permanently poison the engine - the next request should retry. Only a
-deterministic missing-deps failure should be cached. Also: a malformed detection
-box must be skipped, not crash the whole page.
-"""
+"""The optional handwriting model: what happens if it cannot be loaded or a box is broken."""
 
 import sys
 import types
@@ -17,8 +11,7 @@ from pipeline.handwriting import HandwritingEngine
 
 @pytest.fixture(autouse=True)
 def _pretend_the_optional_packages_exist(monkeypatch):
-    """These tests are about error handling, not the model, so they must also run
-    where torch and transformers are not installed."""
+    """So that these tests also run where torch and transformers are not installed."""
     try:
         import torch  # noqa: F401
         import transformers  # noqa: F401
@@ -41,12 +34,12 @@ def test_transient_failure_is_not_cached(monkeypatch):
 
     monkeypatch.setattr(eng, "_build_processor", flaky_processor)
 
-    # First call fails...
+    # The first try fails.
     with pytest.raises(RuntimeError):
         eng._ensure()
-    assert eng._loaded is False, "transient failure must NOT poison the engine"
+    assert eng._loaded is False, "the next page should try again"
 
-    # ...and the SECOND call retries (does not short-circuit on a cached error).
+    # The second one tries again.
     with pytest.raises(RuntimeError):
         eng._ensure()
     assert calls["n"] == 2, "engine should retry the load after a transient failure"
@@ -64,9 +57,9 @@ def test_missing_deps_failure_is_cached(monkeypatch):
 
     with pytest.raises(RuntimeError):
         eng._ensure()
-    assert eng._loaded is True, "deterministic missing-deps failure should be cached"
+    assert eng._loaded is True, "missing packages should be remembered"
 
-    # Second call short-circuits on the cached error (no retry).
+    # Missing packages do not turn up by themselves, so there is no second try.
     with pytest.raises(RuntimeError):
         eng._ensure()
     assert calls["n"] == 1, "missing-deps failure must not be retried every call"

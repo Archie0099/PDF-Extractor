@@ -1,27 +1,18 @@
-"""Pytest configuration + shared fixtures for the PDF Extractor test suite.
-
-Run from the project root with the venv interpreter:
-
-    .venv\\Scripts\\python.exe -m pytest -q
-
-Everything runs offline. The API tests share one FastAPI ``TestClient`` per
-session.
-"""
+"""Shared by all tests: two small PDFs and the app itself. Nothing goes online."""
 
 import os
 import sys
 
 import pytest
 
-# Make the project root importable (``import app`` / ``import pipeline...``)
-# regardless of where pytest is invoked from.
+# So that the tests can be started from any folder.
 _ROOT = os.path.dirname(os.path.abspath(__file__))
 if _ROOT not in sys.path:
     sys.path.insert(0, _ROOT)
 
 
 def _born_digital_pdf(text_lines=None) -> bytes:
-    """A single-page born-digital PDF with a real (selectable) text layer."""
+    """A typed PDF with one page."""
     import fitz
 
     lines = text_lines or [
@@ -40,7 +31,7 @@ def _born_digital_pdf(text_lines=None) -> bytes:
 
 
 def _multipage_with_running_headers(n_pages=4) -> bytes:
-    """A multi-page born-digital PDF with a running header, footer + page no."""
+    """A typed PDF with a header, a footer and page numbers."""
     import fitz
 
     doc = fitz.open()
@@ -68,7 +59,7 @@ def multipage_headers_pdf():
 
 @pytest.fixture(scope="session")
 def client():
-    """A FastAPI TestClient with the app's start-up run."""
+    """The app, started once for all tests."""
     from fastapi.testclient import TestClient
     import app as appmod
 

@@ -1,9 +1,4 @@
-"""Tests for pipeline.online_ocr - the optional Gemini client.
-
-These run fully offline (no network): they exercise key sanitization, response
-parsing, and the documented "only ever raise a single-line RuntimeError, never
-echo the key" contract.
-"""
+"""Reading with Gemini, without going online: keys, replies, and which model is asked."""
 
 import numpy as np
 import pytest
@@ -11,41 +6,40 @@ import pytest
 from pipeline import online_ocr
 
 
-# ----------------------------- key sanitization -----------------------------
+# --- keys ---
 def test_clean_key_accepts_normal_key():
     assert online_ocr._clean_key("  AIzaSyABC123def  ") == "AIzaSyABC123def"
-    # The 'AQ.'-style keys are also valid ASCII.
+    # Newer keys start with AQ.
     assert online_ocr._clean_key("AQ.Ab8-xyz_123") == "AQ.Ab8-xyz_123"
 
 
 @pytest.mark.parametrize("bad", [
-    "AIzaSy\nDEF",        # interior newline (key pasted wrapped across 2 lines)
-    "AIzaSy\rDEF",        # carriage return
-    "AIzaSy\x00DEF",      # NUL
-    "AIzaSycafé",         # non-ASCII
+    "AIzaSy\nDEF",        # pasted over two lines
+    "AIzaSy\rDEF",
+    "AIzaSy\x00DEF",
+    "AIzaSycafé",
 ])
 def test_clean_key_rejects_malformed_without_echoing_key(bad):
     with pytest.raises(RuntimeError) as ei:
         online_ocr._clean_key(bad)
     msg = str(ei.value)
-    # Must NOT contain the key value (the secret part), and must be actionable.
+    # The message says what is wrong, without the key.
     assert "DEF" not in msg and "café" not in msg
     assert "aistudio.google.com" in msg
 
 
 def test_transcribe_with_malformed_key_raises_runtimeerror_not_valueerror():
     img = np.full((10, 10, 3), 255, dtype=np.uint8)
-    # A CR/LF key used to make http.client raise a raw ValueError whose message
-    # INCLUDED the full key -> echoed into per-page error text. Now: clean
-    # RuntimeError, no network call, no key in the message.
+    # http.client would raise an error with the whole key in its text, and that text was
+    # shown with the page.
     with pytest.raises(RuntimeError) as ei:
         online_ocr.transcribe_image_bgr(img, api_key="SECRETKEYPART\nx")
     assert "SECRETKEYPART" not in str(ei.value)
 
 
-# ----------------------------- response parsing -----------------------------
+# --- replies ---
 def test_extract_text_handles_null_text_part():
-    # An explicit {"text": null} part must not raise TypeError on the join.
+    # {"text": null} is allowed.
     payload = {"candidates": [{"finishReason": "STOP", "content": {"parts": [
         {"text": None}, {"text": "real transcription"},
     ]}}]}
@@ -70,20 +64,18 @@ def test_resolve_model_strips_prefix():
 
 
 @pytest.mark.parametrize("payload", [
-    {"candidates": "error"},                    # non-list (string)
-    {"candidates": {"0": {"content": {}}}},     # non-list (dict)
-    {"candidates": ["blocked"]},                # element is not a dict
-    {"candidates": [{"content": "notadict"}]},  # content is not a dict
+    {"candidates": "error"},
+    {"candidates": {"0": {"content": {}}}},
+    {"candidates": ["blocked"]},
+    {"candidates": [{"content": "notadict"}]},
 ])
 def test_extract_text_malformed_candidates_raise_runtimeerror(payload):
-    # A malformed candidates shape (proxy corruption / future API change) must
-    # degrade to the module's single-line RuntimeError contract, not a raw
-    # AttributeError/KeyError that escapes it.
+    # Not what Google documents: a plain message, and not some other error.
     with pytest.raises(RuntimeError):
         online_ocr._extract_text(payload)
 
 
-# ----------------------------- models, waiting, retrying -----------------------------
+# --- models and waiting ---
 def _reply(text):
     return {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": text}]}}]}
 
