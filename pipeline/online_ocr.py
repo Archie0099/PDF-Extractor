@@ -1,22 +1,8 @@
-"""Optional ONLINE OCR via Google Gemini (handwriting + printed transcription).
+"""Optional reading with Google Gemini, for handwriting and poor scans.
 
-This is an OPT-IN, accuracy-first fallback for pages the local engines
-(PP-OCR) read poorly. It sends a rendered PAGE IMAGE to Google's
-Gemini API and returns a verbatim transcription.
-
-PRIVACY: enabling this uploads page images to Google's servers - the bytes
-leave this machine. It is OFF by default and only runs when the caller passes
-a Gemini API key. Do not enable it for confidential documents you cannot send
-to a third party.
-
-SETUP: get a free API key from https://aistudio.google.com/ (Google AI Studio)
-and pass it as ``api_key`` (or wire it to a ``GEMINI_API_KEY`` env var in the
-caller). No extra pip dependency is needed: this module talks to the REST API
-with the Python standard library only (``urllib.request`` + ``json`` +
-``base64``). ``cv2`` is used to JPEG-encode the page image.
-
-Importing this module performs NO network call and has no import-time side
-effects.
+The picture of a page is sent to Google and the text comes back. So this is off until the
+user enters a Gemini key (free at https://aistudio.google.com/), and it is not for
+documents that must stay on the computer. It needs no extra packages.
 """
 
 import base64
@@ -30,24 +16,17 @@ import urllib.request
 import cv2
 import numpy as np
 
-# ---------------------------------------------------------------------------
-# Verified Gemini REST contract.
-# ---------------------------------------------------------------------------
-# Generation endpoint (non-streaming). The canonical reference path is
-# /v1beta/{model=models/*}:generateContent; the model name on the wire is
-# "models/<id>". {model} below is the BARE model id (e.g. "gemini-2.5-pro").
+# {model} is the id without "models/" in front.
 _API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 _GENERATE_URL = _API_BASE + "/{model}:generateContent"
 
-# Auth header preferred over the legacy ?key= query param (keeps the key out of
-# URLs/logs). Header name is literally "x-goog-api-key".
+# The key goes into a header, so that it does not show up in addresses and logs.
 _API_KEY_HEADER = "x-goog-api-key"
 
-# Vision models, best free one first. Google retires model ids every few months
-# (``gemini-2.5-flash``, the previous default, was shut down on 1 Dec 2026 and is
-# now silently answered by a Lite model), so nothing here is trusted blindly: the
-# list the key can really use is fetched and matched against this order, and an
-# unknown newer Flash model is preferred over giving up.
+# Vision models, best free one first. Google retires ids every few months
+# (``gemini-2.5-flash`` was shut down on 1 Dec 2026 and is now silently answered by a Lite
+# model). So the models a key really has are looked up and compared with this list, and a
+# newer Flash model that is not on it is tried before giving up.
 SUPPORTED_MODELS = (
     "gemini-3.8-flash",
     "gemini-3.6-flash",
@@ -78,10 +57,7 @@ _busy_until = {}  # model id -> time.monotonic() until which it is not asked
 _RETRY_WAITS = (4.0, 12.0, 30.0)
 _RETRY_CODES = frozenset({429, 500, 502, 503, 504})
 
-# Verbatim-transcription instruction. The online path runs for ANY page that
-# needs OCR (handwritten OR printed), so this must NOT exclude printed text -
-# it covers both. Still ignores pre-printed page furniture (Date/Page stamps,
-# margin rules) which would otherwise leak into the output.
+# Used for printed pages too, not only for handwriting.
 DEFAULT_PROMPT = (
     "Transcribe all text in this image verbatim — both printed and handwritten. "
     "Preserve line breaks and spelling exactly; do not correct, summarize, or "
@@ -89,39 +65,25 @@ DEFAULT_PROMPT = (
     "header labels, margin rules and ruled lines. Output only the transcription."
 )
 
-# Inline image payload cap. The TOTAL request (image + prompt, base64-expanded)
-# must stay under 20 MB; above that the Files API is required. We guard on the
-# base64 string length and surface an actionable error well before the wire.
+# Google takes 20 MB in one request. Stop before that, with a message that helps.
 _MAX_INLINE_B64_BYTES = 20 * 1024 * 1024
 
-# Cap the longest image side sent to Gemini. Gemini internally tiles images
-# (~768 px tiles), so a huge 300-DPI render only inflates the upload with no
-# accuracy gain - and a multi-MB PNG over a slow connection causes "write
-# operation timed out" errors. Downscaling + JPEG keeps requests small and fast.
+# Gemini cuts pictures into tiles of about 768 px. A larger picture gains nothing and can
+# time out on a slow connection.
 _MAX_IMAGE_SIDE = 2048
 _JPEG_QUALITY = 90
 
 
 def is_configured(api_key) -> bool:
-    """True if a usable (non-empty) Gemini API key has been supplied.
-
-    Does NOT validate the key against the network - it only checks presence,
-    so calling it is free and side-effect-free.
-    """
+    """Is there a key at all? Does not ask Google if it is valid."""
     return bool(api_key and str(api_key).strip())
 
 
 def _clean_key(api_key) -> str:
-    """Return the trimmed key, or raise a clean, KEY-FREE RuntimeError.
+    """The key without spaces around it. Raises a RuntimeError if it cannot be one.
 
-    A key with an interior newline (pasted wrapped across two lines) or a
-    non-ASCII/control character would otherwise make http.client raise a raw
-    ValueError - whose message INCLUDES the full key value - or a
-    UnicodeEncodeError, neither of which subclasses HTTPError/URLError, so they
-    escape the documented "only ever raise a single-line RuntimeError" contract
-    and (for the ValueError case) echo the key into the per-page error text that
-    jobs.py broadcasts/stores. Validate up front and never put the key in the
-    message.
+    With a line break or a strange character in the key, http.client raises an error that
+    has the whole key in its text. It would be shown and stored with the page.
     """
     key = str(api_key).strip()
     if not key.isascii() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in key):
@@ -133,11 +95,7 @@ def _clean_key(api_key) -> str:
 
 
 def _resolve_model(model) -> str:
-    """Return a clean bare model id, defaulting when unset.
-
-    Accepts either a bare id ("gemini-2.5-pro") or the "models/<id>" form and
-    normalizes to the bare id used in the URL placeholder.
-    """
+    """The model id without ``models/`` in front, or the default if there is none."""
     name = str(model or "").strip()
     if name.startswith("models/"):
         name = name[len("models/"):]
@@ -174,7 +132,7 @@ def encode_jpeg(img_bgr: np.ndarray) -> bytes:
 
 
 def _build_request_body(image_b64: str, mime_type: str, prompt: str) -> dict:
-    """Assemble the generateContent request body per the verified contract."""
+    """The body of a request for one picture."""
     return {
         "contents": [
             {
@@ -195,22 +153,16 @@ def _build_request_body(image_b64: str, mime_type: str, prompt: str) -> dict:
 
 
 def _extract_text(payload: dict) -> str:
-    """Pull the transcription out of a generateContent response.
+    """The text of a reply, which can come in several parts.
 
-    Concatenates the ``text`` of every part in ``candidates[0].content.parts``
-    (text output can be split across parts). Raises an actionable RuntimeError
-    when the response carries no usable text - e.g. a prompt-level block
-    (``promptFeedback.blockReason``) or a non-STOP ``finishReason`` such as
-    SAFETY / MAX_TOKENS / RECITATION.
+    Raises a RuntimeError that says what to do if Gemini refused the page or stopped early.
     """
-    # Prompt blocked before any candidate was produced.
+    # Refused before there was any answer
     feedback = payload.get("promptFeedback") if isinstance(payload.get("promptFeedback"), dict) else {}
     block_reason = feedback.get("blockReason")
     candidates = payload.get("candidates") or []
     if not isinstance(candidates, list):
-        # A non-list "candidates" (proxy corruption / future API change) would
-        # otherwise index/attribute-error below and escape the module's
-        # single-line-RuntimeError contract. Degrade to a clean message.
+        # Not what Google documents. Say so here, or it fails further down.
         raise RuntimeError(
             "Gemini returned an unexpected response shape (candidates was not a "
             "list); retry shortly."
@@ -235,8 +187,7 @@ def _extract_text(payload: dict) -> str:
     parts = content.get("parts")
     if not isinstance(parts, list):
         parts = []
-    # ``part.get("text", "")`` only defaults when the key is ABSENT; an explicit
-    # ``{"text": null}`` would yield None and break the join. Coerce defensively.
+    # A part can be {"text": null}, and then get() returns None.
     text = "".join(
         str(part.get("text") or "") for part in parts
         if isinstance(part, dict) and not part.get("thought")  # its thinking, not the page
@@ -269,11 +220,7 @@ def _extract_text(payload: dict) -> str:
 
 
 def _friendly_http_error(err: urllib.error.HTTPError) -> RuntimeError:
-    """Translate an HTTPError into an actionable RuntimeError.
-
-    Reads the JSON ``error`` body (code/message/status) to surface the API's
-    own message and maps the common status codes to plain guidance.
-    """
+    """A RuntimeError with Google's own message and a hint what to do."""
     code = err.code
     api_message = ""
     api_status = ""
@@ -285,7 +232,7 @@ def _friendly_http_error(err: urllib.error.HTTPError) -> RuntimeError:
             api_message = str(error_obj.get("message") or "").strip()
             api_status = str(error_obj.get("status") or "").strip()
     except Exception:
-        # Body wasn't JSON or couldn't be read; fall back to the status code.
+        # No JSON in it, so only the status is known.
         pass
 
     detail = api_message or err.reason or "no detail provided"
@@ -393,12 +340,9 @@ def _fetch(request, timeout) -> dict:
 
 
 def list_models(api_key, *, timeout=30) -> list:
-    """Validate the key and return available bare model ids (no network on import).
+    """The ids of the models this key can read pages with.
 
-    Calls ``GET /v1beta/models`` and returns the bare ids (``models/`` prefix
-    stripped) of models that support ``generateContent``. Doubles as a cheap
-    key-validation call for the UI. Raises an actionable RuntimeError on a bad
-    key / network failure, mirroring ``transcribe_image_bgr``.
+    Also used to check a key: raises a RuntimeError if it is wrong.
     """
     if not is_configured(api_key):
         raise RuntimeError(
@@ -407,7 +351,7 @@ def list_models(api_key, *, timeout=30) -> list:
         )
     api_key = _clean_key(api_key)
     request = urllib.request.Request(
-        _API_BASE,  # GET https://generativelanguage.googleapis.com/v1beta/models
+        _API_BASE,
         method="GET",
         headers={_API_KEY_HEADER: api_key},
     )
@@ -428,10 +372,7 @@ def list_models(api_key, *, timeout=30) -> list:
 
 
 def best_available_model(available) -> str:
-    """Pick the strongest handwriting model we support that the key can access.
-
-    Falls back to :data:`DEFAULT_MODEL` if none of ``available`` is recognized.
-    """
+    """The best model of ours that the key has, else a newer Flash model, else the default."""
     avail = set(available or ())
     for m in SUPPORTED_MODELS:
         if m in avail:

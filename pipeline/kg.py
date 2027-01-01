@@ -1,40 +1,12 @@
-"""Optional knowledge-graph + embedding search over EXTRACTED text (Gemini).
+"""Questions about a document, answered with Google Gemini.
 
-After a PDF is extracted, this module turns its per-page text into a small
-**knowledge graph** - typed entities (nodes) joined by ``(subject, predicate,
-object)`` triples (edges) - embeds every node into a vector space, and answers a
-query by combining **semantic vector search** (conceptually-related entities)
-with **explicit graph traversal** (following the facts). The answer is
-*explainable*: every result carries the supporting triples and the page each
-came from.
+The text of each page is turned into facts of the form (subject, predicate, object).
+Names are the nodes of a graph, facts are its edges. Every node also gets a vector, so
+a question finds nodes that mean something similar, and the edges lead on to what is
+connected with them. Each answer comes with the facts behind it and their pages.
 
-DESIGN / IDENTITY
-- This is an OPT-IN, online feature. Like ``online_ocr.py`` it sends text to
-  Google's Gemini API, so it is OFF by default and only runs when the caller
-  passes a Gemini API key. The page text leaves this machine.
-- ZERO new pip dependencies: the REST calls use the Python standard library
-  only (``urllib.request`` + ``json``); the graph is a plain in-memory
-  adjacency structure; ``numpy`` (already a core dep) holds the node vectors.
-  This keeps the feature working on the lean hosted build too (no torch /
-  sentence-transformers / networkx required).
-- The security-critical key sanitization and the HTTP error mapping are REUSED
-  from ``online_ocr`` so the "never echo the key, only raise a single-line
-  RuntimeError" contract holds here as well.
-
-Importing this module performs NO network call and has no import-time side
-effects.
-
-Public API
-----------
-``extract_triples(text, *, api_key, model=None, timeout=...) -> dict``
-    Pull ``{"entities": [...], "triples": [...]}`` out of one page of text.
-``embed_texts(texts, *, api_key, model=None, task_type=..., timeout=...) -> np.ndarray``
-    Embed a list of strings to an ``(n, dim)`` float32 matrix.
-``build_graph(pages, *, api_key, ...) -> KnowledgeGraph``
-    Build a per-document graph from ``[(page_number, text), ...]``.
-``KnowledgeGraph``
-    Holds the graph + node vectors; ``.search(query, ...)`` does hybrid
-    retrieval and returns ranked, explainable results.
+The text is sent to Google, so this is off until the user enters a Gemini key. It needs
+no extra packages: the requests use the standard library, the vectors are numpy arrays.
 """
 
 import hashlib
@@ -51,8 +23,7 @@ from typing import Optional
 
 import numpy as np
 
-# Reuse the verified, security-tested helpers from the OCR client so the key is
-# sanitized identically and HTTP errors never leak it.
+# Shared with the Gemini reader, so that a key never ends up in an error message.
 from pipeline.online_ocr import (
     BACKUP_MODEL,
     DEFAULT_MODEL,
@@ -68,61 +39,43 @@ from pipeline.online_ocr import (
     without_key,
 )
 
-# ---------------------------------------------------------------------------
-# Gemini REST endpoints (same base/host as online_ocr; different methods).
-# ---------------------------------------------------------------------------
+# Gemini addresses, on the same server as in online_ocr
 _GENERATE_URL = _API_BASE + "/{model}:generateContent"
 _BATCH_EMBED_URL = _API_BASE + "/{model}:batchEmbedContents"
-_EMBED_URL = _API_BASE + "/{model}:embedContent"  # single-item fallback
+_EMBED_URL = _API_BASE + "/{model}:embedContent"  # one text at a time
 
-# Triple extraction must default to a FREE-TIER model (Flash). Pro/preview
-# models return HTTP 429 limit:0 on the free tier - see online_ocr notes.
-# The default follows online_ocr, which is where retired model ids are handled.
+# A Flash model: the free tier refuses Pro models. Retired ids are handled in online_ocr.
 DEFAULT_TRIPLE_MODEL = DEFAULT_MODEL
 
-# Embeddings: the wire format wants the "models/" prefix in the per-request
-# "model" field. The embedding model id has CHANGED over time - Google retired
-# `text-embedding-004` on v1beta (it now 404s) in favour of `gemini-embedding-001`.
-# So we DON'T trust a single hard-coded id: build_graph DISCOVERS the model the
-# key can actually use via ModelService.ListModels (`_pick_embedding_model`),
-# trying this preference order and falling back to the default only if discovery
-# fails. Order newest→oldest so a key that still has an old model also works.
+# Google retires embedding models too: text-embedding-004 is gone for many keys. So the
+# models a key really has are looked up and taken in this order (_pick_embedding_model).
 DEFAULT_EMBED_MODEL = "gemini-embedding-001"
 EMBED_MODEL_PREFERENCE = (
-    "gemini-embedding-001",   # current GA model (default ~3072-dim; we L2-normalize)
-    "text-embedding-004",     # legacy 768-dim (retired on v1beta for many keys)
-    "embedding-001",          # older fallback
+    "gemini-embedding-001",   # current, about 3072 numbers a text
+    "text-embedding-004",     # 768 numbers, retired for many keys
+    "embedding-001",          # older still
 )
 
-# Gemini caps batchEmbedContents at 100 requests per call; chunk to stay under.
+# Gemini takes at most 100 texts in one request.
 _EMBED_BATCH = 100
 
-# Defensive cap on per-page text sent for triple extraction. A single PDF page
-# is tiny next to Flash's context window, but a pathological page (e.g. a giant
-# embedded text dump) shouldn't balloon the request.
+# More text than any normal page has. Protects against a broken text layer.
 _MAX_PAGE_CHARS = 100_000
 
-# Transient-failure backoff. Free-tier embedding/generate limits are real, so a
-# 429/503 is retried a few times with exponential backoff before giving up.
+# The free tier is soon busy (429 or 503), so a request is tried a few times.
 _RETRY_STATUSES = frozenset({429, 503})
 _RETRY_ATTEMPTS = 4
-_RETRY_BASE_DELAY = 1.5  # seconds; doubled each attempt
+_RETRY_BASE_DELAY = 1.5  # seconds, doubled each time
 
-# Build scalability: per-page triple extraction is one (I/O-bound) Gemini call
-# each, so they're fanned across this SHARED, bounded pool instead of running
-# strictly sequentially - a multi-page build is ~Nx faster on a key with real
-# throughput. The pool is module-level on purpose: being shared, it also caps the
-# TOTAL number of concurrent Gemini calls across simultaneous builds/users, so one
-# big document can't blow the rate limit for everyone. Overshoot of the provider's
-# rate limit is absorbed by the 429/503 backoff in _post_json. Graph mutation stays
-# single-threaded (results are collected, then applied in deterministic page order).
+# Pages are sent side by side, which is several times faster than one after the other. All
+# documents share this pool, so that a long one cannot use up the limit for everybody. The
+# graph itself is built on one thread.
 _BUILD_CONCURRENCY = 5
 _EXTRACT_POOL = ThreadPoolExecutor(
     max_workers=_BUILD_CONCURRENCY, thread_name_prefix="kg-extract"
 )
 
-# Instruction for triple extraction. We ask for typed entities AND triples and
-# force a JSON response via responseSchema for deterministic parsing.
+# What the model is asked. The answer has to be JSON of the shape below.
 _TRIPLE_PROMPT = (
     "You are building a knowledge graph from a document. From the TEXT below, "
     "extract the key entities and the factual relationships between them.\n"
@@ -137,7 +90,7 @@ _TRIPLE_PROMPT = (
     "extractable facts, return empty lists.\n\nTEXT:\n"
 )
 
-# Response schema for generateContent - keeps output a strict JSON object.
+# The shape of the answer
 _TRIPLE_SCHEMA = {
     "type": "OBJECT",
     "properties": {
@@ -169,15 +122,11 @@ _TRIPLE_SCHEMA = {
 }
 
 
-# ---------------------------------------------------------------------------
-# Low-level HTTP (stdlib) - mirrors online_ocr's request/error handling.
-# ---------------------------------------------------------------------------
+# Requests
 class GeminiHTTPError(RuntimeError):
-    """A friendly, KEY-FREE Gemini HTTP error that also carries the status code.
+    """An error from Gemini, worded for the user and without the key.
 
-    Subclasses RuntimeError so every existing ``except RuntimeError`` still
-    catches it; the ``.code`` lets callers branch (e.g. fall back from
-    batchEmbedContents to embedContent on a 404 method-not-found).
+    ``code`` is the HTTP status, for callers that treat some of them differently.
     """
 
     def __init__(self, message, code=None):
@@ -186,12 +135,10 @@ class GeminiHTTPError(RuntimeError):
 
 
 def _post_json(url: str, body: dict, api_key: str, *, timeout: float) -> dict:
-    """POST a JSON body to Gemini and return the parsed JSON response.
+    """Send ``body`` to Gemini and return the JSON of the reply.
 
-    ``api_key`` must already be sanitized via ``_clean_key``. Retries 429/503
-    with exponential backoff, then maps any HTTP/network/non-JSON failure to a
-    single-line RuntimeError (never echoing the key - ``_friendly_http_error``
-    reads only the API's own error body).
+    ``api_key`` comes from ``_clean_key``. Waits and tries again when Gemini is busy. Every
+    failure becomes a one-line RuntimeError without the key.
     """
     data = json.dumps(body).encode("utf-8")
     request = urllib.request.Request(
@@ -227,13 +174,8 @@ def _post_json(url: str, body: dict, api_key: str, *, timeout: float) -> dict:
                 "The Gemini request timed out after {}s.".format(timeout)
             ) from None
         except (OSError, http.client.HTTPException) as err:
-            # The connection dropped mid-body: urlopen() returned headers but
-            # response.read() failed (e.g. ConnectionResetError - an OSError not
-            # wrapped in URLError - or http.client.IncompleteRead, which isn't
-            # even an OSError). This clause MUST sit after URLError/TimeoutError
-            # (both OSError subclasses). Mapping it to a single-line RuntimeError
-            # keeps the "_post_json only ever raises RuntimeError" contract that
-            # build_graph's per-page isolation and non-fatal embedding rely on.
+            # The connection dropped while the reply came in. This has to stand below URLError
+            # and TimeoutError, which are OSErrors too. Callers only expect a RuntimeError.
             raise RuntimeError(
                 "The Gemini connection dropped while reading the response ({}); "
                 "retry shortly.".format(err)
@@ -260,7 +202,7 @@ def _post_json(url: str, body: dict, api_key: str, *, timeout: float) -> dict:
 
 
 def _resolve_model(model, default: str) -> str:
-    """Return a clean bare model id (no ``models/`` prefix), defaulting when unset."""
+    """The model id without ``models/`` in front, or ``default`` if there is none."""
     name = (str(model).strip() if model else "") or default
     if name.startswith("models/"):
         name = name[len("models/"):]
@@ -269,23 +211,14 @@ def _resolve_model(model, default: str) -> str:
     return name or default
 
 
-# Process-level cache of the discovered embedding model, keyed by a HASH of the
-# API key (never the key itself). Different keys/projects can have access to
-# different models - on the multi-user demo Space the first visitor's key must
-# NOT pin the model for everyone. Only a SUCCESSFUL discovery is cached, so a
-# transient failure that fell back to the default is retried next time.
+# The embedding model found for each key (stored as a hash). Keys differ in what they may
+# use, and on the public demo many visitors share this process. After a failed lookup
+# nothing is stored, so the next build tries again.
 _EMBED_MODEL_RESOLVED: dict = {}
 
 
 def _list_embedding_models(api_key, *, timeout=30) -> list:
-    """Return bare ids of models the key can use for embedding.
-
-    Calls ``GET /v1beta/models`` and keeps those whose
-    ``supportedGenerationMethods`` include ``batchEmbedContents`` (what we call)
-    or ``embedContent``. Used to pick a model that actually exists, instead of
-    hard-coding an id that Google may retire (the cause of the text-embedding-004
-    404). Mirrors ``online_ocr.list_models`` but filters for embedding support.
-    """
+    """The models this key can use for embedding, as Google lists them."""
     api_key = _clean_key(api_key)
     request = urllib.request.Request(
         _API_BASE, method="GET", headers={_API_KEY_HEADER: api_key}
@@ -305,9 +238,7 @@ def _list_embedding_models(api_key, *, timeout=30) -> list:
             "The Gemini request timed out after {}s.".format(timeout)
         ) from None
     except (OSError, http.client.HTTPException) as err:
-        # Connection dropped while reading the ListModels body (see _post_json).
-        # Keep it a single-line RuntimeError so _pick_embedding_model's
-        # `except RuntimeError` catches it and falls back to the default model.
+        # The connection dropped, see _post_json.
         raise RuntimeError(
             "The Gemini connection dropped while reading the response ({}); "
             "retry shortly.".format(err)
@@ -331,12 +262,9 @@ def _list_embedding_models(api_key, *, timeout=30) -> list:
 
 
 def _pick_embedding_model(api_key, requested=None, *, timeout=30) -> str:
-    """Choose an embedding model id the key can actually use.
+    """The embedding model to use: ``requested`` if given, else the best one the key has.
 
-    An explicit ``requested`` model wins. Otherwise discover the available
-    embedding models and pick by :data:`EMBED_MODEL_PREFERENCE`; on a transient
-    discovery failure fall back to :data:`DEFAULT_EMBED_MODEL` (without caching,
-    so it's retried). A successful discovery is cached for the process.
+    If the list cannot be fetched, the default is used for this time.
     """
     if requested:
         return _resolve_model(requested, DEFAULT_EMBED_MODEL)
@@ -350,26 +278,22 @@ def _pick_embedding_model(api_key, requested=None, *, timeout=30) -> str:
         available = set()
     chosen = next((m for m in EMBED_MODEL_PREFERENCE if m in available), None)
     if not chosen and available:
-        # An unfamiliar but embedding-capable model - prefer one that looks like
-        # an embedding model, else just take the first deterministically.
+        # None of the known names: take one that has "embedding" in it, else any.
         chosen = next(
             (m for m in sorted(available) if "embedding" in m.lower()),
             sorted(available)[0],
         )
     if chosen:
-        _EMBED_MODEL_RESOLVED[key_hash] = chosen  # cache only a real discovery
+        _EMBED_MODEL_RESOLVED[key_hash] = chosen
         return chosen
     return DEFAULT_EMBED_MODEL
 
 
-# ---------------------------------------------------------------------------
-# Response parsers (pure functions - unit-tested with canned dicts, no network).
-# ---------------------------------------------------------------------------
+# Reading the replies
 def _response_text(payload: dict) -> str:
-    """Concatenate the text parts of a generateContent response.
+    """The text of a reply.
 
-    Handles a prompt-level block or a non-STOP finishReason by raising an
-    actionable RuntimeError, and tolerates an explicit ``{"text": null}`` part.
+    Raises a RuntimeError that says what to do if Gemini refused or stopped early.
     """
     feedback = payload.get("promptFeedback") or {}
     block_reason = feedback.get("blockReason")
@@ -393,20 +317,16 @@ def _response_text(payload: dict) -> str:
 
 
 def _parse_triple_payload(payload: dict) -> dict:
-    """Parse a generateContent response into ``{"entities": [...], "triples": [...]}``.
+    """The entities and triples in a reply.
 
-    The model is asked to return a JSON object (responseMimeType=application/json),
-    so the candidate text is itself a JSON string. We parse it and coerce every
-    field to clean strings, dropping malformed/empty rows. Never raises on a
-    merely-empty or slightly-malformed result - returns empty lists instead, so
-    one odd page can't fail the whole build.
+    The model answers with JSON as text. Empty or malformed rows are left out, and an answer
+    that cannot be used gives empty lists, so one odd page does not fail the document.
     """
     text = _response_text(payload).strip()
     if not text:
         return {"entities": [], "triples": []}
-    # Strip a ```json ... ``` fence if the model wrapped its JSON in one - but
-    # only the fence markers, so backticks legitimately inside the content
-    # (e.g. a value with a code span) are preserved.
+    # Take off the ```json fence some models put around the answer, but no other
+    # backticks: they may belong to the text.
     if text.startswith("```"):
         text = text[3:]
         if text[:4].lower() == "json":
@@ -419,7 +339,7 @@ def _parse_triple_payload(payload: dict) -> dict:
     except (ValueError, TypeError):
         return {"entities": [], "triples": []}
     if not isinstance(obj, dict):
-        # Some models return a bare array of triples.
+        # Some models send only the list of triples.
         obj = {"triples": obj} if isinstance(obj, list) else {}
 
     entities = []
@@ -445,11 +365,9 @@ def _parse_triple_payload(payload: dict) -> dict:
 
 
 def _parse_embed_payload(payload: dict, expected: int) -> list:
-    """Parse a batchEmbedContents response into a list of float vectors.
+    """The vectors in a reply, in the order of the request.
 
-    Response shape: ``{"embeddings": [{"values": [...]}, ...]}`` in request
-    order. Raises if the count doesn't match what we sent (a silent mismatch
-    would misalign vectors with nodes).
+    Raises if there are not ``expected`` of them: they would belong to the wrong nodes.
     """
     embeddings = payload.get("embeddings")
     if not isinstance(embeddings, list):
@@ -473,7 +391,7 @@ def _parse_embed_payload(payload: dict, expected: int) -> list:
 
 
 def _parse_single_embed_payload(payload: dict) -> list:
-    """Parse a single-item embedContent response: ``{"embedding": {"values": [...]}}``."""
+    """The vector in the reply to a request with one text."""
     emb = payload.get("embedding") if isinstance(payload, dict) else None
     values = emb.get("values") if isinstance(emb, dict) else None
     if not isinstance(values, list) or not values:
@@ -482,7 +400,7 @@ def _parse_single_embed_payload(payload: dict) -> list:
 
 
 def _embed_item(wire_model: str, text: str, task_type: str) -> dict:
-    """One embedding request item (same shape for batch list and single body)."""
+    """One text to embed, as both kinds of request want it."""
     return {
         "model": wire_model,
         "content": {"parts": [{"text": text}]},
@@ -490,15 +408,12 @@ def _embed_item(wire_model: str, text: str, task_type: str) -> dict:
     }
 
 
-# ---------------------------------------------------------------------------
-# Public extraction / embedding calls.
-# ---------------------------------------------------------------------------
+# Facts and vectors for a text
 def extract_triples(text: str, *, api_key, model=None, timeout: float = 120) -> dict:
-    """Extract typed entities + ``(subject, predicate, object)`` triples from text.
+    """The entities and triples in a page of text.
 
-    Returns ``{"entities": [{"name","type"}], "triples":
-    [{"subject","predicate","object"}]}``. Provenance (the source page) is NOT
-    returned by the model - the caller attaches it.
+    Returns ``{"entities": [{"name", "type"}], "triples": [{"subject", "predicate",
+    "object"}]}``. The caller adds the page number.
     """
     if not is_configured(api_key):
         raise RuntimeError(
@@ -545,14 +460,10 @@ def embed_texts(
     task_type: str = "RETRIEVAL_DOCUMENT",
     timeout: float = 120,
 ) -> np.ndarray:
-    """Embed a list of strings into an ``(n, dim)`` float32 matrix via Gemini.
+    """Turn texts into vectors, one row for each.
 
-    ``task_type`` should be ``RETRIEVAL_DOCUMENT`` for the graph's nodes and
-    ``RETRIEVAL_QUERY`` for the search query - the embedding model uses it to
-    tune the vectors for retrieval, a real accuracy win. Batches at 100 inputs
-    per request (Gemini's cap) and concatenates in order. Pass an explicit
-    ``model`` (typically resolved by :func:`_pick_embedding_model`); the default
-    is only a last resort since Google retires embedding-model ids over time.
+    ``task_type`` is ``RETRIEVAL_DOCUMENT`` for nodes and ``RETRIEVAL_QUERY`` for a question,
+    which gives better matches. ``model`` usually comes from :func:`_pick_embedding_model`.
     """
     if not is_configured(api_key):
         raise RuntimeError(
@@ -579,8 +490,7 @@ def embed_texts(
                 vectors.extend(_parse_embed_payload(payload, len(chunk)))
                 continue
             except GeminiHTTPError as exc:
-                # 404 = this model/version doesn't expose batchEmbedContents.
-                # Degrade to per-item embedContent instead of failing the build.
+                # This model takes only one text at a time.
                 if exc.code != 404:
                     raise
                 use_batch = False
@@ -592,11 +502,9 @@ def embed_texts(
     return np.asarray(vectors, dtype=np.float32)
 
 
-# ---------------------------------------------------------------------------
-# Graph data structures + builder.
-# ---------------------------------------------------------------------------
+# The graph
 def _norm_key(name: str) -> str:
-    """Canonical key for entity de-duplication (case/space-insensitive)."""
+    """Names that differ only in case or spaces are the same node."""
     return re.sub(r"\s+", " ", str(name or "").strip()).casefold()
 
 
@@ -609,28 +517,25 @@ def _tokens(text: str) -> set:
 
 @dataclass
 class KnowledgeGraph:
-    """A per-document knowledge graph + node embeddings, held in RAM.
+    """The facts of one document, kept in memory together with its ``Job``.
 
-    Nodes are entities; edges are ``(subject, predicate, object)`` triples, each
-    carrying the page it came from (provenance). Node vectors live in a parallel
-    float32 matrix (L2-normalized for cosine). Everything is plain Python +
-    numpy - no networkx, no external store - so it evicts with its ``Job`` and
-    serializes only via the explicit ``to_*`` methods (never leaked by accident).
+    Entities are the nodes. Triples are the edges, and each knows its page. The browser only
+    gets what the ``to_...`` methods return.
     """
 
-    # Parallel arrays indexed by node id (0..n-1).
+    # Lists by node id
     nodes: list = field(default_factory=list)        # [{name, type, pages, degree}]
     triples: list = field(default_factory=list)      # [{subject_id, predicate, object_id, subject, object, page}]
     adjacency: dict = field(default_factory=dict)     # node_id -> [(neighbor_id, triple_index)]
     _index: dict = field(default_factory=dict, repr=False)  # norm_key -> node_id
-    vectors: Optional[np.ndarray] = field(default=None, repr=False)  # (n, dim) L2-normalized
+    vectors: Optional[np.ndarray] = field(default=None, repr=False)  # one row for each node
     embed_model: Optional[str] = None
-    # Build telemetry (surfaced so partial builds / degraded search aren't silent).
-    pages_built: int = 0      # pages whose triple extraction succeeded
-    pages_failed: int = 0     # pages skipped due to a per-page Gemini failure
-    embed_error: Optional[str] = None  # set if embedding failed -> lexical-only
+    # How the build went, so that the page can say what is missing
+    pages_built: int = 0      # pages that were read
+    pages_failed: int = 0     # pages that Gemini failed on
+    embed_error: Optional[str] = None  # why there are no vectors
 
-    # --- construction helpers ------------------------------------------------
+    # Building
     def _add_node(self, name: str, etype: str = "OTHER", page: Optional[int] = None) -> int:
         key = _norm_key(name)
         if not key:
@@ -644,7 +549,7 @@ class KnowledgeGraph:
             )
             self.adjacency[nid] = []
         node = self.nodes[nid]
-        # Prefer a known type over OTHER if a later mention supplies one.
+        # A later mention may know the type.
         if (not node["type"] or node["type"] == "OTHER") and etype and etype != "OTHER":
             node["type"] = etype
         if page is not None and page not in node["pages"]:
@@ -667,17 +572,16 @@ class KnowledgeGraph:
                 "page": page,
             }
         )
-        # Undirected adjacency for traversal; direction is kept in the triple.
+        # Can be followed both ways. The triple knows which way it points.
         self.adjacency[s_id].append((o_id, tindex))
         self.adjacency[o_id].append((s_id, tindex))
         self.nodes[s_id]["degree"] += 1
         self.nodes[o_id]["degree"] += 1
 
     def _node_embed_text(self, nid: int) -> str:
-        """Text used to embed a node: its name/type + a little fact context."""
+        """What is embedded for a node: its name, its type and a few of its facts."""
         node = self.nodes[nid]
         bits = ["{} ({})".format(node["name"], node["type"])]
-        # Up to a few connected facts give the embedding semantic context.
         ctx = [
             "{} {} {}".format(t["subject"], t["predicate"], t["object"])
             for _, tindex in self.adjacency[nid][:3]
@@ -688,7 +592,7 @@ class KnowledgeGraph:
         return ". ".join(bits)
 
     def set_vectors(self, vectors: Optional[np.ndarray], model: Optional[str] = None) -> None:
-        """Attach (and L2-normalize) the node-vector matrix."""
+        """Set the vectors of the nodes, scaled to length 1."""
         if vectors is None or getattr(vectors, "size", 0) == 0:
             self.vectors = None
             return
@@ -698,7 +602,6 @@ class KnowledgeGraph:
         self.vectors = v / norms
         self.embed_model = model
 
-    # --- public properties ---------------------------------------------------
     @property
     def num_nodes(self) -> int:
         return len(self.nodes)
@@ -711,14 +614,11 @@ class KnowledgeGraph:
     def has_vectors(self) -> bool:
         return self.vectors is not None and self.vectors.shape[0] == len(self.nodes)
 
-    # --- retrieval -----------------------------------------------------------
+    # Searching
     def _semantic_scores(self, query: str, query_vec: Optional[np.ndarray]):
-        """Per-node relevance to the query in [0,1].
+        """How well each node fits the query (0 to 1), and whether vectors were used for it.
 
-        Returns ``(scores, used_vectors)``. Uses cosine similarity when vectors +
-        a usable query vector are available; otherwise falls back to lexical
-        token overlap (``used_vectors=False``) so the caller can report the mode
-        accurately even when it silently fell back (e.g. a dim mismatch).
+        Without vectors, or if the one of the query has another length, shared words count.
         """
         n = len(self.nodes)
         if n == 0:
@@ -727,9 +627,9 @@ class KnowledgeGraph:
             q = np.asarray(query_vec, dtype=np.float32).reshape(-1)
             qn = np.linalg.norm(q)
             if qn > 0 and q.shape[0] == self.vectors.shape[1]:
-                sims = self.vectors @ (q / qn)  # cosine; both are L2-normalized
-                return ((sims + 1.0) / 2.0).astype(np.float32), True  # [-1,1]->[0,1]
-        # Lexical fallback.
+                sims = self.vectors @ (q / qn)  # cosine
+                return ((sims + 1.0) / 2.0).astype(np.float32), True  # -1..1 to 0..1
+        # Shared words
         q_tokens = _tokens(query)
         scores = np.zeros((n,), dtype=np.float32)
         if not q_tokens:
@@ -741,11 +641,9 @@ class KnowledgeGraph:
         return scores, False
 
     def _multi_source_paths(self, seeds: list, hops: int) -> dict:
-        """Multi-source BFS from ``seeds`` up to ``hops``.
+        """The shortest way from the nearest of ``seeds`` to every node within ``hops`` steps.
 
-        Returns ``{node_id: (distance, source_seed_id, [triple_index,...])}``
-        where the triple list is the chain of edges from the nearest seed to the
-        node (empty for the seeds themselves).
+        Returns ``{node_id: (steps, seed_id, [triple_index, ...])}``.
         """
         result: dict = {}
         prev: dict = {}
@@ -764,7 +662,7 @@ class KnowledgeGraph:
                     prev[nb_id] = (u, tindex)
                     result[nb_id] = (dist + 1, src, [])
                     queue.append(nb_id)
-        # Reconstruct triple chains via predecessors.
+        # Walk back from each node to its seed.
         for nid in list(result.keys()):
             dist, src, _ = result[nid]
             chain = []
@@ -789,19 +687,14 @@ class KnowledgeGraph:
         max_results: int = 10,
         timeout: float = 60,
     ) -> dict:
-        """Hybrid retrieval: semantic seeds + graph traversal -> explainable answers.
+        """Answer a query from the graph.
 
-        1. Score every node's semantic relevance to ``query`` (cosine over
-           embeddings, else lexical).
-        2. Take the ``top_k`` strongest as SEED nodes.
-        3. Traverse up to ``hops`` from the seeds to gather connected entities +
-           the linking triples.
-        4. Rank candidates by ``semantic + graph-proximity`` and return each
-           answer with its supporting path (chain of triples) and page refs.
+        The ``top_k`` nodes that fit best are the seeds. From there up to ``hops`` facts are
+        followed, and everything reached is ranked by how well it fits and how near it is. Each
+        answer has the chain of facts that led to it, with their pages.
 
-        If ``query_vec`` is given it is used directly; otherwise, when an
-        ``api_key`` is supplied and the graph has vectors, the query is embedded
-        via Gemini (RETRIEVAL_QUERY). With neither, search degrades to lexical.
+        Nodes are compared by meaning if there is a ``query_vec``, or an ``api_key`` to get one,
+        and by shared words otherwise.
         """
         query = str(query or "").strip()
         out = {
@@ -814,7 +707,7 @@ class KnowledgeGraph:
         if not query or not self.nodes:
             return out
 
-        # Obtain a query vector if we can (don't fail search if embedding fails).
+        # If the query cannot be embedded, the search goes on by words.
         if query_vec is None and self.has_vectors and is_configured(api_key):
             try:
                 mat = embed_texts(
@@ -834,14 +727,14 @@ class KnowledgeGraph:
         if sem.size == 0 or float(sem.max()) <= 0:
             return out
 
-        # Seeds = strongest semantic matches.
+        # Where to start
         order = np.argsort(-sem)
         seeds = [int(i) for i in order[:max(1, top_k)] if sem[int(i)] > 0]
         out["seeds"] = [self.nodes[i]["name"] for i in seeds]
 
         reach = self._multi_source_paths(seeds, hops=max(0, hops))
 
-        # Rank reachable candidates.
+        # Everything within reach
         W_SEM, W_GRAPH, DECAY = 0.6, 0.4, 0.55
         scored = []
         for nid, (dist, src, chain) in reach.items():
@@ -856,8 +749,7 @@ class KnowledgeGraph:
             node = self.nodes[nid]
             path_triples = [self._triple_view(t) for t in chain]
             path_pages = sorted({t["page"] for t in path_triples if t["page"] is not None})
-            # The entity's own incident facts make even a seed (empty path)
-            # explainable; cap a few of the highest-information ones.
+            # A seed has no path, so show some of its own facts.
             fact_idx = [tindex for _, tindex in self.adjacency.get(nid, [])][:6]
             facts = [self._triple_view(t) for t in fact_idx]
             for t in list(chain) + fact_idx:
@@ -876,7 +768,7 @@ class KnowledgeGraph:
                 }
             )
 
-        # Flat, de-duplicated list of every supporting triple referenced above.
+        # All facts used above, each of them once
         out["triples"] = list(used_triples.values())
         return out
 
@@ -889,12 +781,11 @@ class KnowledgeGraph:
             "page": t["page"],
         }
 
-    # --- serialization (explicit; the graph is NEVER auto-serialized) --------
+    # For the browser and for the download
     def to_viz_dict(self, max_nodes: int = 120) -> dict:
-        """Compact node/edge lists for the vanilla-canvas visualization.
+        """Nodes and edges for the drawing.
 
-        Caps to the highest-degree ``max_nodes`` so a huge graph stays drawable
-        (and the dropped count is reported, never silently truncated).
+        At most ``max_nodes``, those with the most connections. Says how many were left out.
         """
         order = sorted(
             range(len(self.nodes)), key=lambda i: self.nodes[i]["degree"], reverse=True
@@ -929,7 +820,7 @@ class KnowledgeGraph:
         }
 
     def to_export_dict(self) -> dict:
-        """Full graph for the .kg.json export (entities + triples + provenance)."""
+        """The whole graph, for the .kg.json download."""
         return {
             "entities": [
                 {"name": n["name"], "type": n["type"], "pages": sorted(n["pages"])}
@@ -952,33 +843,14 @@ def build_graph(
     embed: bool = True,
     timeout: float = 120,
 ) -> KnowledgeGraph:
-    """Build a per-document :class:`KnowledgeGraph` from extracted page text.
+    """Build the graph of a document.
 
-    Parameters
-    ----------
-    pages : list[tuple[int, str]]
-        ``(page_number, text)`` pairs - typically
-        ``[(p.page, p.text) for p in job.pages if p.status == "done"]``.
-    api_key : str
-        A Gemini API key (required; this is the opt-in online feature).
-    triple_model, embed_model : str, optional
-        Model overrides; default to Flash + a discovered embedding model
-        (``_pick_embedding_model``, prefers gemini-embedding-001).
-    max_pages : int, optional
-        Cap the number of non-empty pages processed (cost control). None = all.
-    embed : bool
-        If True (default) also embed the nodes so semantic search works; if
-        False the graph supports lexical search only (cheaper).
+    ``pages`` is a list of ``(page_number, text)``, of which at most ``max_pages`` are sent.
+    Without ``embed``, the graph can only be searched by words.
 
-    Per-page triple extraction is fanned across a shared bounded pool
-    (``_EXTRACT_POOL``), so a multi-page build is much faster on a key with real
-    throughput; the shared pool also caps total concurrent Gemini calls. Each
-    page is isolated - a single failed page is skipped and counted
-    (``pages_failed``); only an all-pages failure raises. Embedding failure is
-    non-fatal (``embed_error`` set, lexical search retained).
-
-    Returns a graph (possibly empty if the document yields no facts). Raises a
-    single-line RuntimeError only for a missing key or a hard Gemini failure.
+    A page that fails is skipped and counted in ``pages_failed``. If all of them fail, a
+    RuntimeError says why. If only the vectors fail, the graph is kept and ``embed_error`` is
+    set.
     """
     if not is_configured(api_key):
         raise RuntimeError(
@@ -993,17 +865,15 @@ def build_graph(
     graph = KnowledgeGraph()
     last_error: Optional[Exception] = None
 
-    # Fan the per-page Gemini calls across the shared pool (concurrency), then
-    # build the graph single-threaded below in PAGE ORDER so node ids stay
-    # deterministic and the adjacency dicts are never mutated from two threads.
+    # Ask for the pages side by side, but add them in page order, so that the same document
+    # always gives the same graph.
     def _extract_one(text):
         return extract_triples(text, api_key=api_key, model=triple_model, timeout=timeout)
 
     futures = [(page_no, _EXTRACT_POOL.submit(_extract_one, text)) for page_no, text in usable]
     results: dict = {}
     for page_no, fut in futures:
-        # Isolate each page: one rate-limited / safety-blocked page (common on the
-        # free tier) must NOT discard every other page (and its API spend).
+        # One page that is refused must not cost the others.
         try:
             results[page_no] = fut.result()
         except RuntimeError as exc:
@@ -1012,29 +882,26 @@ def build_graph(
 
     for page_no, _text in usable:
         data = results.get(page_no)
-        if not isinstance(data, dict):  # a skipped page (exception) or missing
+        if not isinstance(data, dict):  # skipped
             graph.pages_failed += 1
             continue
         graph.pages_built += 1
-        # Register typed entities first so types are known, then triples.
+        # Entities first, because they bring the types.
         for e in data.get("entities", []):
             graph._add_node(e["name"], e.get("type", "OTHER"), page=page_no)
         for t in data.get("triples", []):
             graph._add_triple(t["subject"], t["predicate"], t["object"], page=page_no)
 
-    # If EVERY page failed, this is a systemic failure (bad key / quota / network),
-    # not "a document with no facts" - surface it instead of returning an empty graph.
+    # Then it is the key, the quota or the connection. An empty graph would look as if the
+    # document had no facts.
     if usable and graph.pages_failed == len(usable):
         raise last_error or RuntimeError(
             "Knowledge-graph extraction failed for every page."
         )
 
     if embed and graph.num_nodes:
-        # Resolve the embedding model the key can actually use (Google retires
-        # ids over time), so search uses the SAME model the nodes were built with.
-        # Embeddings are the SEMANTIC half: if they fail (quota / retired model),
-        # keep the graph for LEXICAL search rather than throwing away the (costly)
-        # triple extraction. The degradation is surfaced via has_vectors/embed_error.
+        # Without vectors the graph can still be searched by words. It would be a pity to lose
+        # the facts, which took most of the requests.
         try:
             resolved = _pick_embedding_model(api_key, embed_model, timeout=min(timeout, 30))
             node_texts = [graph._node_embed_text(i) for i in range(graph.num_nodes)]
@@ -1048,11 +915,8 @@ def build_graph(
             graph.set_vectors(vectors, model=resolved)
         except RuntimeError as exc:
             graph.embed_error = str(exc)
-            # If the DISCOVERED model 404'd (Google retired the id mid-process),
-            # drop its per-key cache entry so the NEXT build re-discovers a
-            # working model instead of pinning the dead one for the whole process
-            # lifetime. Only for discovery (no explicit embed_model) and only on a
-            # model-not-found 404 - a transient 429/quota must NOT evict a good id.
+            # Google retired the model since it was looked up. Forget it, so that the next build
+            # looks again. Not for a used-up quota, and not for a model the caller chose.
             if (
                 isinstance(exc, GeminiHTTPError)
                 and exc.code == 404

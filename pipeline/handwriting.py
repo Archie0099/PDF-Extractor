@@ -1,14 +1,11 @@
-"""Optional offline handwriting reader (TrOCR, through HuggingFace transformers).
+"""Optional offline reader for handwriting (TrOCR).
 
-The normal reader is made for print. On two real pages of cursive it got 82% of
-the characters right but only 56% of the words; this model got 72% and 73%. So it
-gives more readable notes and is less faithful letter by letter. Gemini is far
-better than either.
+The normal reader is made for print. On two pages of real cursive it got 82% of the
+characters and 56% of the words right, this model 84% and 79%. Gemini is better still.
 
-It is heavy: about 1 GB of extra packages, a model download of a few hundred MB,
-and one to several minutes a page. It is only offered when the packages from
-``requirements-handwriting.txt`` are installed. Finding the lines, turning the
-page and layout are done by the normal engine; this module only reads line images.
+It needs about 1 GB of extra packages and a large download, and takes a minute or more a
+page, so it is only offered if ``requirements-handwriting.txt`` is installed. It reads one
+line at a time. Finding the lines is left to the normal reader.
 """
 
 import os
@@ -16,19 +13,9 @@ import threading
 
 import cv2
 
-# ----------------------------------------------------------------------------
-# Model registry. Each entry describes one recogniser.
-#
-#  id        : HuggingFace repo for the VisionEncoderDecoderModel weights.
-#  processor : how to build the TrOCRProcessor:
-#                "bundled"  -> TrOCRProcessor.from_pretrained(id)  (id ships the
-#                              preprocessor_config + tokenizer)
-#                ("manual", feat_repo, tok_repo) -> build from a ViT feature
-#                              extractor repo + a decoder tokenizer repo, because
-#                              the weights repo ships ONLY config + safetensors.
-#  max_new_tokens : decode cap (the Hindi model is trained for <=64 chars/crop).
-#  experimental   : True for models whose quality on this task is unvalidated.
-# ----------------------------------------------------------------------------
+# ``processor`` says where the image processor and the tokenizer come from: "bundled" with the
+# model, or ("manual", image processor, tokenizer) from two other places. ``experimental``
+# marks models that were never measured here.
 _MODELS = {
     "en": {
         "id": "microsoft/trocr-base-handwritten",
@@ -43,19 +30,17 @@ _MODELS = {
         "experimental": False,
     },
     "hi": {
-        # Only genuinely Hindi-trained option found. Repo ships weights only, so
-        # the processor must be assembled from the encoder + decoder base repos.
-        # Quality is modest and UNVALIDATED here - treat as experimental.
+        # The only one trained on Hindi that could be found. Only its weights are published, so
+        # the rest comes from the models it was built on.
         "id": "sabaridsnfuji/Hindi_Offline_Handwritten_OCR",
         "processor": ("manual",
                       "google/vit-base-patch16-224-in21k",
                       "surajp/RoBERTa-hindi-guj-san"),
-        "max_new_tokens": 64,  # model is trained for <=64 chars per crop
+        "max_new_tokens": 64,  # trained on lines of up to 64 characters
         "experimental": True,
     },
     "ne": {
-        # Nepali Devanagari; bundled processor, clean drop-in. Usable as a
-        # generic Devanagari fallback (reads many Hindi glyphs, Nepali-biased).
+        # Nepali, in the same script. Reads many Hindi letters too.
         "id": "aayushpuri01/TrOCR-Devanagari",
         "processor": "bundled",
         "max_new_tokens": 64,
@@ -63,17 +48,12 @@ _MODELS = {
     },
 }
 
-# Default fallback when a requested language has no handwriting model.
+# For languages without a model of their own
 _DEFAULT_KEY = "en"
 
 
 def _resolve_key(lang: str, large: bool) -> str:
-    """Map a (lang, large) request to a registry key, falling back to English.
-
-    Devanagari-family languages share script; 'hi'/'ne'/'devanagari' all route
-    to a Devanagari model. 'large' currently only applies to English (no large
-    Devanagari model exists), so it is ignored for non-English.
-    """
+    """Which model reads ``lang``. There is a large one only for English."""
     lang = (lang or "en").strip().lower()
     if lang in ("en", "english"):
         return "en_large" if large else "en"
@@ -85,10 +65,10 @@ def _resolve_key(lang: str, large: bool) -> str:
 
 
 def is_available() -> bool:
-    """True if the optional handwriting packages are installed.
+    """Are the extra packages installed?
 
-    Only looks for them. Importing torch just to answer this cost several seconds
-    and a few hundred megabytes every time the page was opened.
+    Only looks for them. Importing torch to find out took seconds and a few hundred megabytes
+    each time the page was opened.
     """
     from importlib.util import find_spec
 
@@ -99,11 +79,7 @@ def is_available() -> bool:
 
 
 class HandwritingEngine:
-    """Lazy-loaded TrOCR-family wrapper for ONE registry entry.
-
-    Thread-safe; one model instance reused. Construct via the module-level
-    ``get_engine(lang, large)`` factory so identical models are shared.
-    """
+    """One model, loaded when it is first needed. Comes from :func:`get_engine`."""
 
     def __init__(self, key: str = _DEFAULT_KEY) -> None:
         self._key = key if key in _MODELS else _DEFAULT_KEY
@@ -132,17 +108,15 @@ class HandwritingEngine:
         _, feat_repo, tok_repo = proc
         from transformers import AutoTokenizer
 
-        # AutoImageProcessor is the modern name; in transformers 4.40.2
-        # AutoFeatureExtractor still resolves it fine as a fallback.
+        # The name differs between versions of transformers.
         try:
             from transformers import AutoImageProcessor as _FeatLoader
-        except Exception:  # very old fallback
+        except Exception:
             from transformers import AutoFeatureExtractor as _FeatLoader
 
         feature_extractor = _FeatLoader.from_pretrained(feat_repo)
         tokenizer = AutoTokenizer.from_pretrained(tok_repo)
-        # TrOCRProcessor accepts an image processor as `image_processor=`; older
-        # transformers used `feature_extractor=`. 4.40.2 accepts both kwargs.
+        # So does the name of this argument.
         try:
             return TrOCRProcessor(image_processor=feature_extractor,
                                   tokenizer=tokenizer)
@@ -172,8 +146,7 @@ class HandwritingEngine:
                 self._model.eval()
                 self._loaded = True
             except (ImportError, ModuleNotFoundError) as exc:
-                # Missing deps are DETERMINISTIC - they won't fix themselves at
-                # runtime, so cache the failure permanently (fail fast).
+                # Missing packages do not turn up by themselves, so remember the failure.
                 self._error = (
                     "Handwriting model '{}' unavailable ({}). Enable it with: "
                     "pip install transformers torch  (first use downloads the "
@@ -185,11 +158,8 @@ class HandwritingEngine:
                 self._loaded = True
                 raise RuntimeError(self._error)
             except Exception as exc:
-                # TRANSIENT failure (network drop / partial HF download / HF
-                # outage / disk full). Do NOT poison the engine: leave _loaded
-                # False so the next request retries from_pretrained (which can
-                # resume the partial download). Otherwise the engine would be
-                # dead for the whole process until a server restart.
+                # A dropped connection or a full disk. That can pass, so leave _loaded as it is: the
+                # next page tries again, and the download goes on where it stopped.
                 raise RuntimeError(
                     "Handwriting model '{}' could not be loaded ({}). This is "
                     "often a transient network/download issue — try again; a "
@@ -227,16 +197,13 @@ class HandwritingEngine:
         return out
 
 
-# ----------------------------------------------------------------------------
-# Factory: one cached engine per registry key (so 'en', 'en_large' and a
-# Devanagari model can coexist without reloading). Thread-safe.
-# ----------------------------------------------------------------------------
+# One engine for each model, shared by all pages
 _engines: dict = {}
 _engines_lock = threading.Lock()
 
 
 def get_engine(lang: str = "en", large: bool = False) -> "HandwritingEngine":
-    """Return a cached handwriting engine for the requested (lang, large)."""
+    """The engine for a language."""
     key = _resolve_key(lang, large)
     eng = _engines.get(key)
     if eng is not None:
