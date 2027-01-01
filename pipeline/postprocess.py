@@ -5,7 +5,7 @@ as a running header/footer only if a normalized version of it recurs in the top
 OR bottom band of a strong majority of pages - and it is removed ONLY from that
 band, never from a page body.
 
-Safety properties (each guards a real failure mode found in review):
+Safety properties (each guards against a real failure):
   * The top and bottom bands are DISJOINT and capped at half the page's
     non-blank lines, so on short/sparse pages a body line can never be counted
     as both header and footer (which previously emptied invoice/form pages).

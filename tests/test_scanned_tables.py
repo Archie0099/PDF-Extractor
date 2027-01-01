@@ -56,6 +56,26 @@ def test_amounts_of_a_scanned_table_stay_on_their_row(tilt):
     assert wrong == []
 
 
+def test_name_that_ends_in_an_amount_does_not_hide_the_close_columns_beside_it():
+    rows = [["Particulars", "Unit", "Bags", "Credit", "Share", "GST", "GST"],
+            ["Interest at 12.50", "Kg", "312", "-2,330.87", "18%", "12%", "12%"],
+            ["Transport to mill", "", "956", "673,193.75", "12%", "28%", "28%"],
+            ["Bardana 27.50", "", "795", "16,771,712.30", "28%", "", "5%"],
+            ["Bardana 27.50", "Qtl", "", "724,075.24", "5%", "5%", "28%"],
+            ["Cheque for 1,250.00", "Kg", "448", "10,636,752.17", "18%", "18%", "12%"],
+            ["Diesel @ 92.50", "", "491", "3,606.35", "5%", "18%", "12%"],
+            ["Labour charges", "Kg", "690", "43,843.23", "", "5%", "28%"]]
+    page = fitz.open().new_page()
+    for i, row in enumerate(rows):
+        y = 90 + 11.7 * i
+        page.insert_text((45, y), row[0], fontsize=9)
+        page.insert_text((141, y), row[1], fontsize=9)
+        for x, cell in zip((191.6, 263.1, 301.1, 333.6, 366.1), row[2:]):
+            right(page, x, y, cell, 9)
+        page.draw_line((40, y + 3), (375, y + 3), width=0.4)
+    assert grid(tilted_scan(page, 200, 0)) == rows
+
+
 @pytest.mark.parametrize("tilt", [0.6, -0.5])
 def test_slightly_tilted_statement_keeps_dates_and_amounts_together(tilt):
     page, want = statement(20, {5, 6, 13}, True)

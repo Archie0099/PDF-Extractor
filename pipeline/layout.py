@@ -144,17 +144,35 @@ def _looks_like_columns(left, right, lh) -> bool:
 
     cl, filll, dl, yl, flowl = stats(rl, fl)
     cr, fillr, dr, yr, flowr = stats(rr, fr)
-    small, big = (yl, yr) if len(yl) <= len(yr) else (yr, yl)
-    lo, hi = max(yl[0], yr[0]) - lh, min(yl[-1], yr[-1]) + lh
-    inside = [y for y in small if lo <= y <= hi]
-    matched = sum(1 for y in inside if min(abs(y - b) for b in big) < 0.25 * lh)
-    aligned = matched / len(inside) if inside else 0.0
+
+    def level(ya, yb):
+        small, big = (ya, yb) if len(ya) <= len(yb) else (yb, ya)
+        lo, hi = max(ya[0], yb[0]) - lh, min(ya[-1], yb[-1]) + lh
+        inside = [y for y in small if lo <= y <= hi]
+        matched = sum(1 for y in inside if min(abs(y - b) for b in big) < 0.25 * lh)
+        return matched / len(inside) if inside else 0.0
+
+    # Also by the pieces next to the strip alone: a row may hold parts of two tables that
+    # are not level, and then its height is that of neither.
+    aligned = max(level(yl, yr), level(sorted(f.yc for f in fl), sorted(f.yc for f in fr)))
 
     # Rows set well apart whose two halves are level throughout are pairs, however
     # long their wording is: running text has its lines closer together.
     if aligned >= 0.95 and len(yl) == len(yr) and min(
             _median([b - a for a, b in zip(ys, ys[1:])]) for ys in (yl, yr)) > 1.5 * lh:
         return False
+    # Two lists or two tables beside each other, set with the same line spacing but not
+    # level: every line on one side is off by the same amount.
+    both_wide = len(left) / len(rl) >= 1.8 and len(right) / len(rr) >= 1.6
+    both_numbered = all(sum(1 for r in rows if _NUMBERED.match(min(r, key=lambda f: f.x0).text)) > 0.7 * len(rows)
+                        for rows in (rl, rr))
+    # Figures printed in a little lower than the names they belong to are no table by themselves.
+    if both_wide and _is_table_by_itself(rl) and _is_table_by_itself(rr) or both_numbered:
+        shift = _all_shifted([f.yc for f in fl], [f.yc for f in fr])
+        # Each table is level in itself. In a form every value is off its label.
+        uneven = [max(f.yc for f in r) - min(f.yc for f in r) for r in rl + rr if len(r) > 1]
+        if shift and (not uneven or _median(uneven) < 0.5 * shift):
+            return True
     # Running text on both sides. Long table cells can be just as wide, but they
     # do not flow from one line into the next.
     if (cl >= 18 and cr >= 18 and filll >= 0.55 and fillr >= 0.55
@@ -171,6 +189,34 @@ def _looks_like_columns(left, right, lh) -> bool:
     grid = any(grids)
     return (aligned < 0.45 and (min(cl, cr) >= 6 or grid) and max(cl, cr) >= 14
             and min(len(rl), len(rr)) >= 4 and dl >= 0.4 and dr >= 0.4)
+
+
+_NUMBERED = re.compile(r"\(?\d{1,3}[.)](?!\d)")
+
+
+def _is_table_by_itself(rows) -> bool:
+    """Do most rows have a name and end in a figure? Names differ, units ("kg") repeat."""
+    names = []
+    for row in rows:
+        words = [f.text for f in row if sum(ch.isalpha() for ch in f.text) > 2 and not _NUMBERISH.match(f.text)]
+        if words and _NUMBERISH.match(max(row, key=lambda f: f.x1).text):
+            names.append(words[0])
+    return len(names) > 0.7 * len(rows) and len(set(names)) > 2
+
+
+def _all_shifted(ya, yb) -> float:
+    """By how much two sets of lines with the same spacing stand between each other, or 0."""
+    if min(len(ya), len(yb)) < 4:
+        return 0.0
+    pa, pb = (_median([b - a for a, b in zip(ys, ys[1:])]) for ys in (ya, yb))
+    pitch = min(pa, pb)
+    if pitch <= 0 or abs(pa - pb) > 0.1 * pitch:
+        return 0.0
+    # Lines that one side has more than the other, at its top or foot, have no neighbour.
+    shifts = [s for s in (min((abs(y - b) for b in yb)) for y in ya) if s <= 0.6 * pitch]
+    usual = _median(shifts)
+    same = sum(1 for s in shifts if abs(s - usual) <= 0.12 * pitch)
+    return usual if len(shifts) >= 4 and usual >= 0.22 * pitch and same >= 0.8 * len(shifts) else 0.0
 
 
 def _flows(pieces, fill) -> bool:
@@ -303,8 +349,9 @@ _AMOUNTS = re.compile(r"-?\d[\d,]*\.\d\d(?: -?\d[\d,]*\.\d\d)+")
 _WORD_AND_AMOUNT = re.compile(r".*[^\W\d].* -?\d[\d,]*\.\d\d")
 
 
-def _words(row, lh):
-    """The smallest known pieces of a row, ``(x0, x1, text)`` from left to right."""
+def _words(row, lh, whole=False):
+    """The smallest known pieces of a row, ``(x0, x1, text)`` from left to right.
+    ``whole``: leave a name with an amount at its end in one piece."""
     out = []
     for f in row:
         if f.words:
@@ -315,7 +362,7 @@ def _words(row, lh):
         x0, x1 = f.x0 + margin, f.x1 - margin
         if _AMOUNTS.fullmatch(f.text):
             parts = f.text.split(" ")
-        elif _WORD_AND_AMOUNT.fullmatch(f.text):
+        elif not whole and _WORD_AND_AMOUNT.fullmatch(f.text):
             parts = f.text.rsplit(" ", 1)
         else:
             out.append((x0, x1, f.text))
@@ -338,10 +385,10 @@ def _words(row, lh):
     return sorted(out)
 
 
-def _gaps(row, lh):
+def _gaps(row, lh, whole=False):
     """``(free, spaces, words)`` of one row: the stretches of x with nothing in them,
     the widths of the spaces between its words, and its words in order."""
-    words = _words(row, lh)
+    words = _words(row, lh, whole)
     free, spaces, right = [(float("-inf"), words[0][0])], [], words[0][1]
     for x0, x1, _ in words[1:]:
         if x0 - right > 0.12 * lh:
@@ -497,42 +544,87 @@ def _mark_tight_tables(rows, lh):
     if len(rows) < _MIN_TIGHT_ROWS:
         return rows
     known = [None if _is_rtl("".join(f.text for f in r)) else _gaps(r, lh) for r in rows]
+    # An amount at the end of a name may stand in a column of its own, but it can also be
+    # part of the name ("Rent 15,000.00"). Then it is not in line and columns are missed.
+    # So look a second time with such names in one piece, and take what has more columns.
+    whole = None
+    if any(not f.words and _WORD_AND_AMOUNT.fullmatch(f.text) for r in rows for f in r):
+        whole = [k and _gaps(r, lh, whole=True) for r, k in zip(rows, known)]
     slack = (0.12 if all(f.words for r in rows for f in r) else 0.35) * lh
     out, i = list(rows), 0
     while i + _MIN_TIGHT_ROWS <= len(rows):
-        # A few rows that share at least two gaps ...
-        common = known[i][0] if known[i] else []
-        for k in range(i + 1, i + _MIN_TIGHT_ROWS):
-            common = _overlaps(common, known[k][0], 0.15 * lh) if known[k] else []
-        seed = list(range(i, i + _MIN_TIGHT_ROWS))
-        inner = _inner(common)
-        real = [] if len(inner) < 2 else _real_columns([known[k] for k in seed], inner)
-        if len(real) < 2 or not _wider_than_spaces([known[k] for k in seed], real, lh):
+        found = _tight_table_at(i, known, lh, slack)
+        other = whole and _tight_table_at(i, whole, lh, slack)
+        if other and len(other[0]) > (len(found[0]) if found else 0):
+            # Not if the first way finds as many a row or two further down.
+            ahead = [] if found else [_tight_table_at(k, known, lh, slack)
+                                      for k in range(i + 1, min(i + 3, len(rows) - _MIN_TIGHT_ROWS + 1))]
+            if not any(f and len(f[0]) >= len(other[0]) for f in ahead):
+                found = other
+        if found is None:
             i += 1
             continue
-        # ... and all that follow with the same ones. One row in between may differ.
-        members, end, k = seed, i + _MIN_TIGHT_ROWS, i + _MIN_TIGHT_ROWS
-        while k < len(rows) and k <= end + 1:
-            both = _overlaps(common, known[k][0], 0.15 * lh) if known[k] else []
-            still = [g for g in both if any(g[0] < b and a < g[1] for a, b in real)]
-            if len(still) >= len(real):
-                common, real, end = both, still, k + 1
-                members.append(k)
-            k += 1
-        cuts = _real_columns([known[k] for k in members], _inner(common))
-        cuts = _tight_columns([known[k] for k in members], cuts, lh, slack)
-        if cuts is None:
-            i += 1
-            continue
-        # Now that the columns are known, ask the rows around again: some were passed
-        # over because of a gap that turned out to be none.
-        members, end = _rows_with(cuts, known, i, end, lh)
-        while len(members) > _MIN_TIGHT_ROWS and _is_heading(known[members[0]], known, members[1:], cuts, lh, slack):
-            members = members[1:]
+        cuts, members, i = found
+        columns = [[] for _ in range(len(cuts) + 1)]
         for k in members:
-            out[k] = _divide(rows[k], cuts, lh)
-        i = end
+            for column, c in zip(columns, _in_columns(known[k][2], cuts)):
+                if c:
+                    column.append((c[0][0], max(w[1] for w in c), bool(_NUMBERISH.match(" ".join(w[2] for w in c)))))
+        for k in members:
+            end = _end_of_sentence(known[k][2], cuts, columns, slack)
+            out[k] = _divide(rows[k], [c for c in cuts if (c[0] + c[1]) / 2 > end], lh)
     return out
+
+
+def _end_of_sentence(words, cuts, columns, slack):
+    """Where the long description at the start of a row ends that runs on across empty
+    columns. Its words stand where they happen to, not in line with the entries there."""
+    n = 1
+    spaces = [b[0] - a[1] for a, b in zip(words, words[1:])]
+    while n < len(words) and max(spaces[:n]) <= 1.4 * max(min(spaces[:n]), 1e-6):
+        n += 1
+    while n > 1 and _NUMBERISH.match(words[n - 1][2]):  # an amount one space further on
+        n -= 1
+    if not _is_sentence(words[:n]):
+        return float("-inf")
+    pieces = [(i, c) for i, c in enumerate(_in_columns(words[:n], cuts)) if c and i]
+    fits = sum(1 for i, c in pieces if any(
+        2 * sum(abs(e[side] - own) <= slack and e[2] == bool(_NUMBERISH.match(" ".join(w[2] for w in c)))
+                for e in columns[i]) > len(columns[i])
+        for side, own in ((0, c[0][0]), (1, c[-1][1]))))
+    return words[n - 1][1] if pieces and 2 * fits < len(pieces) else float("-inf")
+
+
+def _tight_table_at(i, known, lh, slack):
+    """``(cuts, rows, end)`` of the tight table that begins in row ``i``, or None."""
+    # A few rows that share at least two gaps ...
+    common = known[i][0] if known[i] else []
+    for k in range(i + 1, i + _MIN_TIGHT_ROWS):
+        common = _overlaps(common, known[k][0], 0.15 * lh) if known[k] else []
+    seed = list(range(i, i + _MIN_TIGHT_ROWS))
+    inner = _inner(common)
+    real = [] if len(inner) < 2 else _real_columns([known[k] for k in seed], inner)
+    if len(real) < 2 or not _wider_than_spaces([known[k] for k in seed], real, lh):
+        return None
+    # ... and all that follow with the same ones. One row in between may differ.
+    members, end, k = seed, i + _MIN_TIGHT_ROWS, i + _MIN_TIGHT_ROWS
+    while k < len(known) and k <= end + 1:
+        both = _overlaps(common, known[k][0], 0.15 * lh) if known[k] else []
+        still = [g for g in both if any(g[0] < b and a < g[1] for a, b in real)]
+        if len(still) >= len(real):
+            common, real, end = both, still, k + 1
+            members.append(k)
+        k += 1
+    cuts = _real_columns([known[k] for k in members], _inner(common))
+    cuts = _tight_columns([known[k] for k in members], cuts, lh, slack)
+    if cuts is None:
+        return None
+    # Now that the columns are known, ask the rows around again: some were passed
+    # over because of a gap that turned out to be none.
+    members, end = _rows_with(cuts, known, i, end, lh)
+    while len(members) > _MIN_TIGHT_ROWS and _is_heading(known[members[0]], known, members[1:], cuts, lh, slack):
+        members = members[1:]
+    return cuts, members, end
 
 
 def _divide(row, cuts, lh):
@@ -558,12 +650,113 @@ def _divide(row, cuts, lh):
 _NUMBERISH = re.compile(r"^[\s\d.,:%/()+\-–₹$€£]*\d[\s\d.,:%/()+\-–₹$€£A-Za-z]{0,4}$")
 
 
-def _table_columns(rows):
+def _table_columns(rows, lh):
     """Column spans shared by these rows, or None if they do not form a table."""
     multi = [r for r in rows if len(r) >= 2]
     n = len(multi)
     if n < 3:
         return None
+    # A line above the table or a long description may reach across a gap between two
+    # columns. Leave such entries out, one gap after the other, as long as entries that
+    # stand apart would end up in one cell.
+    spans, across = _columns_and_exceptions(multi, lh)
+    k = len(spans)
+    if k < 2 or k > 24:
+        return None
+    if sum(len(r) for r in multi) < 0.5 * k * n:
+        return None
+    if k == 2:
+        # Two columns are often just "label .... value"; ask for more evidence.
+        nums = sum(1 for r in multi if _NUMBERISH.match(r[-1].text))
+        if n < 4 or nums < 0.5 * n:
+            return None
+    return spans
+
+
+def _columns_and_exceptions(rows, lh):
+    """The spans of the columns, and the ids of the entries that reach across them."""
+    across = set()
+    spans = _spans(rows, across)
+    for _ in range(24):
+        more = _reaching_across(rows, spans, across, lh)
+        if not more:
+            break
+        across |= more
+        spans = _spans(rows, across)
+    return spans, across
+
+
+_LONG_TABLE = 80
+
+
+def _without_lines_around(rows, lh):
+    """``(first, last + 1)`` of the rows that are the table itself, if lines with two parts
+    ("Bill no. 12      Date 3 May") stand above it and hide where its columns are. Lines below
+    stay in: nobody can tell them from a last item without an amount."""
+    everything = 0, len(rows)
+    multi = [r for r in rows if len(r) >= 2]
+    if len(multi) < 4 or len(rows) > _LONG_TABLE:  # in a long table they do little, and it takes time
+        return everything
+    spans, across = _columns_and_exceptions(multi, lh)
+    if len(spans) < 3 or not across:
+        return everything
+    used = [0] * len(spans)
+    for r in multi:
+        for i in {_nearest(c, spans) for c in r}:
+            used[i] += 1
+
+    def is_line(r):  # what ends in a figure may be an entry with a long description
+        return len(r) < 2 or len(r) == 2 and not _NUMBERISH.match(r[1].text)
+
+    def stands_out(part):
+        return any(id(c) in across or used[_nearest(c, spans)] == 1 for r in part if len(r) == 2 for c in r)
+
+    a, b = everything
+    while a < len(rows) and is_line(rows[a]):
+        a += 1
+    a = a if stands_out(rows[:a]) else 0
+    return (a, b) if sum(1 for r in rows[a:b] if len(r) >= 2) >= 3 else everything
+
+
+def _nearest(cell, spans):
+    """The number of the span a cell shares most with."""
+    return max(range(len(spans)), key=lambda i: min(cell.x1, spans[i][1]) - max(cell.x0, spans[i][0]))
+
+
+def _reaching_across(rows, spans, across, lh):
+    """The entries that hide a gap between two columns, as a set of their ids.
+
+    A gap is real if entries on its right stand in line, in at least two rows and in no
+    fewer rows than have something written across it. Only what stands between those rows
+    counts against it: the lines above and below a table say nothing about its columns."""
+    if not spans:
+        return set()
+    apart = []  # two neighbours of one row that would share a cell, and the row's number
+    for n, r in enumerate(rows):
+        cells = [c for c in r if id(c) not in across]
+        where = [_nearest(c, spans) for c in cells]
+        apart += [(a, b, n) for a, b, i, j in zip(cells, cells[1:], where, where[1:]) if i == j]
+    if len(apart) < 2:
+        return set()
+    best = None
+    edges = sorted({v for a, b, _ in apart for v in (a.x1, b.x0)})
+    for x in [(p + q) / 2 for p, q in zip(edges, edges[1:])]:
+        here = [(b, n) for a, b, n in apart if a.x1 <= x <= b.x0]
+        if len(here) < 2:
+            continue
+        right = [b for b, _ in here]
+        over = {id(c): n for n, r in enumerate(rows) for c in r if id(c) not in across and c.x0 < x < c.x1}
+        against = sum(1 for n in over.values() if apart[0][2] <= n <= apart[-1][2])
+        level = max(_in_line([b.x0 for b in right], 0.35 * lh), _in_line([b.x1 for b in right], 0.35 * lh))
+        if over and level >= max(2, against) and (best is None or (against, len(over), -level) < best[0]):
+            best = (against, len(over), -level), set(over)
+    return best[1] if best else set()
+
+
+def _spans(multi, across):
+    """The stretches of x that hold entries, without regard to those in ``across``."""
+    n = len(multi)
+    multi = [[c for c in r if id(c) not in across] for r in multi]
     # A column boundary is a stretch of x that (almost) no row writes across.
     events = sorted({v for r in multi for c in r for v in (c.x0, c.x1)})
     allow = n // 10
@@ -582,20 +775,8 @@ def _table_columns(rows):
         spans.append((start, end))
     spans = _with_loners(multi, spans)
     # A sliver where two entries of neighbouring columns nearly meet is no column.
-    used = {max(range(len(spans)), key=lambda i: min(c.x1, spans[i][1]) - max(c.x0, spans[i][0]))
-            for r in multi for c in r} if spans else ()
-    spans = [s for i, s in enumerate(spans) if i in used]
-    k = len(spans)
-    if k < 2 or k > 24:
-        return None
-    if sum(len(r) for r in multi) < 0.5 * k * n:
-        return None
-    if k == 2:
-        # Two columns are often just "label .... value"; ask for more evidence.
-        nums = sum(1 for r in multi if _NUMBERISH.match(r[-1].text))
-        if n < 4 or nums < 0.5 * n:
-            return None
-    return spans
+    used = {_nearest(c, spans) for r in multi for c in r} if spans else ()
+    return [s for i, s in enumerate(spans) if i in used]
 
 
 def _with_loners(rows, spans):
@@ -620,6 +801,20 @@ def _with_loners(rows, spans):
     return sorted(spans + [s for s in out if s[0] < s[1]])
 
 
+def _is_prose(words) -> bool:
+    """A description in words, not a figure and not a row of titles: some of its words
+    are written small, and it does not end in a figure."""
+    return len(words) >= 3 and not _NUMBERISH.match(words[-1]) and \
+        sum(1 for w in words[1:] if w[:1].islower()) >= (2 if len(words) > 3 else 1)
+
+
+def _is_sentence(words) -> bool:
+    """Several words with even spaces. One of them may begin where a column does."""
+    spaces = [b[0] - a[1] for a, b in zip(words, words[1:])]
+    return len(words) >= 4 and min(spaces) > 0 and max(spaces) <= 1.4 * min(spaces) and \
+        _is_prose(" ".join(w[2] for w in words).split())
+
+
 def _divided(cells, row, spans, lh):
     """Divide cells that were joined across a column boundary: pieces with a small gap
     are one entry only as long as the other rows do not show a column there."""
@@ -636,7 +831,7 @@ def _divided(cells, row, spans, lh):
     out = []
     for c in cells:
         inside = [x for x in cuts if c.x0 < x < c.x1]
-        if not inside:
+        if not inside or _is_sentence([w for w in words if c.x0 <= (w[0] + w[1]) / 2 <= c.x1]):
             out.append(c)
             continue
         groups = {}
@@ -651,8 +846,11 @@ def _place(row, spans):
     """Put a row's cells into the table's columns."""
     out = [""] * len(spans)
     for c in row:
-        overlap = [min(c.x1, b) - max(c.x0, a) for a, b in spans]
-        i = max(range(len(spans)), key=lambda j: overlap[j])
+        i = _nearest(c, spans)
+        under = [j for j, (a, b) in enumerate(spans) if c.x0 < (a + b) / 2 < c.x1]
+        if len(under) > 1 and _is_prose(c.text.split()):
+            # A description runs on to the right, and belongs to the column it begins in.
+            i = next((j for j, (a, b) in enumerate(spans) if c.x0 < b), i)
         out[i] = (out[i] + " " + c.text).strip()
     return out
 
@@ -717,8 +915,15 @@ def _find_tables(cell_rows, lh, ys):
                 len(cell_rows[i]) != len(cell_rows[i + 1]):
             i += 1
             continue
+        a, b = _without_lines_around(cell_rows[i:j], lh)
+        if a or b < j - i:
+            spans = _table_columns(cell_rows[i + a:i + b], lh)
+            if spans:
+                yield i + a, i + b, spans
+                i += b
+                continue
         for end in range(j, i + 2, -1):
-            spans = _table_columns(cell_rows[i:end])
+            spans = _table_columns(cell_rows[i:end], lh)
             if spans:
                 found = (i, end, spans)
                 break
@@ -776,9 +981,9 @@ def arrange(frags):
 
 
 def tables_of(lines):
-    """``[[row, ...], ...]`` - the cell grid of every table on a page."""
+    """``[[row, ...], ...]`` - the cell grid of every table on a page, without empty rows."""
     out = {}
     for ln in lines:
-        if ln.get("table") is not None and ln.get("cells"):
+        if ln.get("table") is not None and any(ln.get("cells") or []):
             out.setdefault(ln["table"], []).append(list(ln["cells"]))
     return [out[k] for k in sorted(out)]

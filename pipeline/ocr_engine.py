@@ -329,9 +329,102 @@ def _merge_overlap(old, new, axis, lo, hi):
     return old[keep_old], new[keep_new]
 
 
-def measure_skew(quads: np.ndarray) -> float:
+def measure_skew(quads: np.ndarray, crops=()) -> float:
     """Tilt in degrees, measured from the detected lines themselves, so page shape and
-    white space cannot influence it.
+    white space cannot influence it. ``crops`` are the pictures of the lines.
+
+    The rows across the page say it, unless the print inside the lines knows better: two
+    lists side by side that are not level look like the rows of a tilted page."""
+    rows, (printed, spread) = _skew_of_rows(quads), _skew_of_print(quads, crops)
+    return rows if printed is None or abs(rows - printed) <= spread else printed
+
+
+def _heads_and_feet(crop: np.ndarray) -> np.ndarray:
+    """``[(x, head, foot), ...]`` of the characters in the picture of a line: where each
+    one starts and ends from top to bottom, in fractions of a pixel."""
+    grey = crop if crop.ndim == 2 else cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    ink = np.abs(grey.astype(np.float32) - np.median(grey))
+    dark, h = np.percentile(ink, 98), len(grey)
+    if dark < 30:
+        return np.zeros((0, 3))
+    ink = np.minimum(ink / dark, 1.0)
+    edges = np.flatnonzero(np.diff(np.concatenate([[0], (ink.max(axis=0) > 0.5).astype(np.int8), [0]])))
+    out = []
+    for a, b in zip(edges[::2], edges[1::2]):
+        # Letters that have grown together, or hang from one line, are looked at in pieces.
+        for c in np.array_split(np.arange(a, b), max(1, round((b - a) / (0.6 * h)))):
+            m = ink[:, c[0]:c[-1] + 1].max(axis=1)
+            on = np.flatnonzero(m > 0.5)
+            # Not what the edge of the box cuts through, and no points or dashes.
+            if len(on) < 0.25 * h or on[0] == 0 or on[-1] == h - 1:
+                continue
+            u, v = on[0], on[-1]
+            out.append(((c[0] + c[-1]) / 2, u - (m[u] - 0.5) / (m[u] - m[u - 1]),
+                        v + (m[v] - 0.5) / (m[v] - m[v + 1])))
+    return np.array(out).reshape(-1, 3)
+
+
+# The print has a say if most of its characters stand in line (a share of their pairs). In
+# handwriting and Arabic script fewer do, and only a page full of them can be trusted.
+_IN_LINE, _IN_LINE_OF_MANY = 0.55, 0.35
+_FEW_PAIRS, _MANY_PAIRS = 60, 1000
+_FEW_IN_PART = 20  # a strip or a third of the page with fewer pairs has no say
+
+
+def _skew_of_print(quads: np.ndarray, crops) -> tuple:
+    """``(tilt, spread)``: the tilt at which the characters of each line stand level, and by
+    how much it differs over the page, from top to foot and from left to right. ``(None, 0)``
+    if the print cannot tell.
+
+    Only characters of the same line are compared, so it does not matter how the lines lie
+    to each other. The boxes of short lines only know their tilt to a degree or two.
+
+    The spread is large in a photo taken from the side, where the lines run together, on
+    paper that curls or bulges, and in uneven handwriting. No single tilt of the print is
+    right then.
+    """
+    if not len(crops):
+        return None, 0.0
+    w, h = _side_lengths(quads)
+    flat = np.flatnonzero(w > 2 * h)
+    v = (quads[:, 1] - quads[:, 0]) + (quads[:, 2] - quads[:, 3])
+    own = np.arctan2(v[:, 1], v[:, 0])
+    pairs = []
+    for i in flat[np.argsort(-w[flat])][:60]:
+        e = _heads_and_feet(crops[i])
+        e = e[np.unique(np.linspace(0, len(e) - 1, min(len(e), 24)).round().astype(int))]
+        a, b = np.triu_indices(len(e), 1)
+        far = e[b, 0] - e[a, 0] > h[i]
+        d, x = (e[b] - e[a])[far], quads[i, 0, 0] + (e[a, 0] + e[b, 0])[far] / 2
+        c, s = np.cos(own[i]), np.sin(own[i])
+        for k in (1, 2):
+            pairs.append(np.stack([d[:, 0] * c - d[:, k] * s, d[:, 0] * s + d[:, k] * c,
+                                   np.full(len(d), h[i]), x, np.full(len(d), quads[i, :, 1].mean())]))
+    dx, dy, size, x, y = np.concatenate(pairs or [np.zeros((5, 0))], axis=1)
+    middle = np.degrees(np.median(own[flat])) if len(flat) else 0.0
+    if len(dx) < _FEW_PAIRS or abs(middle) > 30:
+        return None, 0.0
+    angles = middle + np.linspace(-4, 4, 161)
+    left, right = quads[flat, :, 0].min(), quads[flat, :, 0].max()
+    strip = ((x - left) / max(right - left, 1.0) * 5).clip(0, 4).astype(int)
+    third = np.searchsorted(np.sort(y), y) * 3 // len(y)
+    strips, thirds = np.zeros((5, len(angles))), np.zeros((3, len(angles)))
+    for i, s in enumerate(np.tan(np.radians(angles))):
+        # A long way counts for more: it tells the angle better.
+        good = dx * np.exp(-((dy - dx * s) / (0.06 * size)) ** 2)
+        strips[:, i], thirds[:, i] = np.bincount(strip, good, 5), np.bincount(third, good, 3)
+    enough = (_IN_LINE if len(dx) < _MANY_PAIRS else _IN_LINE_OF_MANY) * dx.sum()
+    if thirds.sum(axis=0).max() < enough:
+        return None, 0.0
+    strips, thirds = (angles[part[np.bincount(where, minlength=len(part)) >= _FEW_IN_PART].argmax(axis=1)]
+                      for part, where in ((strips, strip), (thirds, third)))
+    if not len(strips) or not len(thirds):
+        return None, 0.0
+    return float(np.median(strips)), float(max(np.ptp(strips), np.ptp(thirds)))
+
+
+def _skew_of_rows(quads: np.ndarray) -> float:
+    """The tilt at which the lines fall into rows.
 
     The angle of a long line is a good first guess. That of a short box is not: it
     comes in steps of a degree or so, and a table of short entries was "straightened"
@@ -663,7 +756,7 @@ class OCREngine:
         read, sideways = (([(t, 1.0) for t in reader(crops)], {}) if reader else
                           self._read_lines(crops, lang, fast))
 
-        page.skew = measure_skew(quads)
+        page.skew = measure_skew(quads, crops)
         a = np.radians(-page.skew)
         rot = np.array([[np.cos(a), -np.sin(a)], [np.sin(a), np.cos(a)]])
         centre = np.array([page.width / 2.0, page.height / 2.0])
