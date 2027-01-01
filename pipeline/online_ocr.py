@@ -88,8 +88,8 @@ def _clean_key(api_key) -> str:
     key = str(api_key).strip()
     if not key.isascii() or any(ord(c) < 0x20 or ord(c) == 0x7F for c in key):
         raise RuntimeError(
-            "The Gemini API key contains invalid characters (control or "
-            "non-ASCII). Re-copy it from https://aistudio.google.com/."
+            "This cannot be a Gemini key: it has characters in it that do not belong there. "
+            "Copy it again from https://aistudio.google.com/."
         )
     return key
 
@@ -112,7 +112,7 @@ def encode_jpeg(img_bgr: np.ndarray) -> bytes:
     """Shrink a huge page and encode it as JPEG, ready to send."""
     if img_bgr is None or getattr(img_bgr, "size", 0) == 0:
         raise RuntimeError(
-            "Online OCR received an empty image; nothing to transcribe."
+            "There is no picture of this page to send to Gemini."
         )
     h, w = img_bgr.shape[:2]
     longest = max(h, w)
@@ -127,7 +127,7 @@ def encode_jpeg(img_bgr: np.ndarray) -> bytes:
         ".jpg", img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), _JPEG_QUALITY]
     )
     if not ok:
-        raise RuntimeError("Online OCR could not encode the page image.")
+        raise RuntimeError("The picture of this page could not be made ready for Gemini.")
     return buf.tobytes()
 
 
@@ -164,19 +164,15 @@ def _extract_text(payload: dict) -> str:
     if not isinstance(candidates, list):
         # Not what Google documents. Say so here, or it fails further down.
         raise RuntimeError(
-            "Gemini returned an unexpected response shape (candidates was not a "
-            "list); retry shortly."
+            "Gemini sent a reply that makes no sense. Try again later."
         )
     if not candidates:
         if block_reason:
             raise RuntimeError(
-                "Gemini blocked the request (promptFeedback.blockReason="
-                "{}). The page image or prompt tripped a safety filter; "
-                "online OCR is unavailable for this page.".format(block_reason)
+                "Gemini refuses to read this page for safety reasons ({}).".format(block_reason)
             )
         raise RuntimeError(
-            "Gemini returned no candidates and no text. The response was "
-            "empty; try again or switch models."
+            "Gemini sent an empty reply. Try again, or choose another model in Settings."
         )
 
     candidate = candidates[0] if isinstance(candidates[0], dict) else {}
@@ -200,20 +196,19 @@ def _extract_text(payload: dict) -> str:
     if not text.strip():
         if finish_reason and finish_reason != "STOP":
             raise RuntimeError(
-                "Gemini produced no text (finishReason={}). This usually "
-                "means the output was cut off (MAX_TOKENS) or filtered "
-                "(SAFETY/RECITATION); try a different page or model.".format(
+                "Gemini sent no text for this page ({}). Try again, or choose another model "
+                "in Settings.".format(
                     finish_reason
                 )
             )
         raise RuntimeError(
-            "Gemini returned an empty transcription for this page."
+            "Gemini found no text on this page."
         )
 
     if finish_reason not in (None, "", "STOP", "FINISH_REASON_UNSPECIFIED"):
         # Never pass off half a page as a whole one.
         raise RuntimeError(
-            "Gemini stopped before the end of the page (finishReason={}).".format(
+            "Gemini stopped before the end of the page ({}).".format(
                 finish_reason)
         )
     return text
@@ -239,40 +234,37 @@ def _friendly_http_error(err: urllib.error.HTTPError) -> RuntimeError:
 
     if code in (401, 403):
         return RuntimeError(
-            "Gemini rejected the API key (HTTP {} {}): {}. Check that "
-            "GEMINI_API_KEY is a valid, enabled key from "
-            "https://aistudio.google.com/ and has access to this model."
+            "Gemini rejected the key (HTTP {} {}): {}. Check it in Settings, under Google "
+            "Gemini key."
             .format(code, api_status or "PERMISSION_DENIED", detail)
         )
     if code == 429:
         return RuntimeError(
-            "Gemini rate limit / quota exceeded (HTTP 429 {}): {}. Slow down "
-            "requests, wait and retry, switch to a lighter model, or request "
-            "a quota increase in Google AI Studio."
+            "The quota of this Gemini key is used up for now (HTTP 429 {}): {}. Wait a while,"
+            " or choose a lighter model in Settings."
             .format(api_status or "RESOURCE_EXHAUSTED", detail)
         )
     if code == 400:
         return RuntimeError(
-            "Gemini rejected the request (HTTP 400 {}): {}. This is usually a "
-            "malformed body, an unsupported model id, or (FAILED_PRECONDITION) "
-            "billing not enabled for your region."
+            "Gemini rejected the request (HTTP 400 {}): {}. Check the key and the model in "
+            "Settings."
             .format(api_status or "INVALID_ARGUMENT", detail)
         )
     if code == 404:
         return RuntimeError(
-            "Gemini model or resource not found (HTTP 404 {}): {}. Check the "
-            "model id ({}).".format(
-                api_status or "NOT_FOUND", detail, ", ".join(SUPPORTED_MODELS)
+            "Gemini does not have this model (HTTP 404 {}): {}. Choose another one in "
+            "Settings.".format(
+                api_status or "NOT_FOUND", detail
             )
         )
     if code in (500, 503, 504):
         return RuntimeError(
-            "Gemini server error (HTTP {} {}): {}. The service is overloaded "
-            "or timed out; retry in a moment or switch to another model."
+            "Gemini is overloaded (HTTP {} {}): {}. Try again in a moment, or choose another "
+            "model in Settings."
             .format(code, api_status or "UNAVAILABLE", detail)
         )
     return RuntimeError(
-        "Gemini request failed (HTTP {} {}): {}.".format(
+        "Gemini could not do this (HTTP {} {}): {}.".format(
             code, api_status or "ERROR", detail
         )
     )
@@ -316,12 +308,11 @@ def _fetch(request, timeout) -> dict:
     except (urllib.error.URLError, TimeoutError) as err:
         reason = getattr(err, "reason", err)
         if isinstance(reason, TimeoutError):
-            error = RuntimeError("The Gemini request timed out after {}s.".format(timeout))
+            error = RuntimeError("Gemini did not answer within {} seconds.".format(timeout))
             error.code = 408
             raise error from None
         raise RuntimeError(
-            "Could not reach the Gemini API ({}). Check your internet "
-            "connection.".format(reason)
+            "Could not reach Gemini ({}). Check your internet connection.".format(reason)
         ) from None
     except (OSError, http.client.HTTPException) as err:
         # The connection dropped half way through the reply.
@@ -332,10 +323,10 @@ def _fetch(request, timeout) -> dict:
         payload = json.loads(raw.decode("utf-8", "replace"))
     except (ValueError, AttributeError) as err:
         raise RuntimeError(
-            "Gemini returned a reply that was not valid JSON ({}).".format(err)
+            "Gemini sent a reply that cannot be read ({}). Try again later.".format(err)
         ) from None
     if not isinstance(payload, dict):
-        raise RuntimeError("Gemini returned an unexpected reply (not a JSON object).")
+        raise RuntimeError("Gemini sent a reply that makes no sense. Try again later.")
     return payload
 
 
@@ -346,8 +337,8 @@ def list_models(api_key, *, timeout=30) -> list:
     """
     if not is_configured(api_key):
         raise RuntimeError(
-            "Online OCR needs a Gemini API key but none was provided. Get a "
-            "free key from https://aistudio.google.com/."
+            "Gemini needs a free key. Get one at https://aistudio.google.com/ and enter it in"
+            " Settings, under Google Gemini key."
         )
     api_key = _clean_key(api_key)
     request = urllib.request.Request(
@@ -426,8 +417,8 @@ def transcribe_jpeg(
     """
     if not is_configured(api_key):
         raise RuntimeError(
-            "Online OCR needs a Gemini API key but none was provided. Get a "
-            "free key from https://aistudio.google.com/."
+            "Gemini needs a free key. Get one at https://aistudio.google.com/ and enter it in"
+            " Settings, under Google Gemini key."
         )
     api_key = _clean_key(api_key)
     image_b64 = base64.standard_b64encode(jpeg).decode("ascii")

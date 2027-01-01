@@ -166,19 +166,17 @@ def _post_json(url: str, body: dict, api_key: str, *, timeout: float) -> dict:
                 without_key(_friendly_http_error(err), api_key), code=err.code) from None
         except urllib.error.URLError as err:
             raise RuntimeError(
-                "Could not reach the Gemini API ({}). Check your internet "
-                "connection.".format(err.reason)
+                "Could not reach Gemini ({}). Check your internet connection.".format(err.reason)
             ) from None
         except TimeoutError:
             raise RuntimeError(
-                "The Gemini request timed out after {}s.".format(timeout)
+                "Gemini did not answer within {} seconds.".format(timeout)
             ) from None
         except (OSError, http.client.HTTPException) as err:
             # The connection dropped while the reply came in. This has to stand below URLError
             # and TimeoutError, which are OSErrors too. Callers only expect a RuntimeError.
             raise RuntimeError(
-                "The Gemini connection dropped while reading the response ({}); "
-                "retry shortly.".format(err)
+                "The connection to Gemini dropped ({}). Try again.".format(err)
             ) from None
     else:  # pragma: no cover - loop always breaks or raises
         raise GeminiHTTPError(
@@ -190,13 +188,11 @@ def _post_json(url: str, body: dict, api_key: str, *, timeout: float) -> dict:
         payload = json.loads(raw.decode("utf-8", "replace"))
     except (ValueError, AttributeError) as err:
         raise RuntimeError(
-            "Gemini returned a response that was not valid JSON ({}). The "
-            "service may be having problems; retry shortly.".format(err)
+            "Gemini sent a reply that cannot be read ({}). Try again later.".format(err)
         ) from None
     if not isinstance(payload, dict):
         raise RuntimeError(
-            "Gemini returned an unexpected response (not a JSON object); "
-            "retry shortly."
+            "Gemini sent a reply that makes no sense. Try again later."
         )
     return payload
 
@@ -230,18 +226,16 @@ def _list_embedding_models(api_key, *, timeout=30) -> list:
         raise RuntimeError(without_key(_friendly_http_error(err), api_key)) from None
     except urllib.error.URLError as err:
         raise RuntimeError(
-            "Could not reach the Gemini API ({}). Check your internet "
-            "connection.".format(err.reason)
+            "Could not reach Gemini ({}). Check your internet connection.".format(err.reason)
         ) from None
     except TimeoutError:
         raise RuntimeError(
-            "The Gemini request timed out after {}s.".format(timeout)
+            "Gemini did not answer within {} seconds.".format(timeout)
         ) from None
     except (OSError, http.client.HTTPException) as err:
         # The connection dropped, see _post_json.
         raise RuntimeError(
-            "The Gemini connection dropped while reading the response ({}); "
-            "retry shortly.".format(err)
+            "The connection to Gemini dropped ({}). Try again.".format(err)
         ) from None
     try:
         payload = json.loads(raw.decode("utf-8", "replace"))
@@ -301,12 +295,10 @@ def _response_text(payload: dict) -> str:
     if not candidates:
         if block_reason:
             raise RuntimeError(
-                "Gemini blocked the request (blockReason={}). The text tripped "
-                "a safety filter; knowledge-graph extraction is unavailable for "
-                "this page.".format(block_reason)
+                "Gemini refuses the text of this page for safety reasons ({}).".format(block_reason)
             )
         raise RuntimeError(
-            "Gemini returned no candidates for knowledge-graph extraction."
+            "Gemini sent an empty reply for this page."
         )
     candidate = candidates[0] or {}
     content = candidate.get("content") or {}
@@ -372,12 +364,11 @@ def _parse_embed_payload(payload: dict, expected: int) -> list:
     embeddings = payload.get("embeddings")
     if not isinstance(embeddings, list):
         raise RuntimeError(
-            "Gemini embedding response had no 'embeddings' list; cannot build "
-            "the vector index."
+            "Gemini sent no vectors for the text."
         )
     if len(embeddings) != expected:
         raise RuntimeError(
-            "Gemini returned {} embeddings for {} inputs (count mismatch).".format(
+            "Gemini sent {} vectors for {} texts.".format(
                 len(embeddings), expected
             )
         )
@@ -385,7 +376,7 @@ def _parse_embed_payload(payload: dict, expected: int) -> list:
     for item in embeddings:
         values = (item or {}).get("values") if isinstance(item, dict) else None
         if not isinstance(values, list) or not values:
-            raise RuntimeError("Gemini returned an empty embedding vector.")
+            raise RuntimeError("Gemini sent an empty vector.")
         out.append([float(v) for v in values])
     return out
 
@@ -395,7 +386,7 @@ def _parse_single_embed_payload(payload: dict) -> list:
     emb = payload.get("embedding") if isinstance(payload, dict) else None
     values = emb.get("values") if isinstance(emb, dict) else None
     if not isinstance(values, list) or not values:
-        raise RuntimeError("Gemini returned an empty embedding vector.")
+        raise RuntimeError("Gemini sent an empty vector.")
     return [float(v) for v in values]
 
 
@@ -417,8 +408,8 @@ def extract_triples(text: str, *, api_key, model=None, timeout: float = 120) -> 
     """
     if not is_configured(api_key):
         raise RuntimeError(
-            "Knowledge-graph extraction needs a Gemini API key but none was "
-            "provided. Get a free key from https://aistudio.google.com/."
+            "Gemini needs a free key. Get one at https://aistudio.google.com/ and enter it in"
+            " Settings, under Google Gemini key."
         )
     clean = str(text or "").strip()
     if not clean:
@@ -467,7 +458,8 @@ def embed_texts(
     """
     if not is_configured(api_key):
         raise RuntimeError(
-            "Knowledge-graph search needs a Gemini API key but none was provided."
+            "Gemini needs a free key. Get one at https://aistudio.google.com/ and enter it in"
+            " Settings, under Google Gemini key."
         )
     items = [str(t or "") for t in texts]
     if not items:
@@ -854,8 +846,8 @@ def build_graph(
     """
     if not is_configured(api_key):
         raise RuntimeError(
-            "Building a knowledge graph needs a Gemini API key. Enter your free "
-            "key from https://aistudio.google.com/, or use the demo key."
+            "Gemini needs a free key. Get one at https://aistudio.google.com/ and enter it in"
+            " Settings, under Google Gemini key."
         )
 
     usable = [(int(pn), str(txt or "")) for pn, txt in pages if str(txt or "").strip()]
@@ -896,7 +888,7 @@ def build_graph(
     # document had no facts.
     if usable and graph.pages_failed == len(usable):
         raise last_error or RuntimeError(
-            "Knowledge-graph extraction failed for every page."
+            "Gemini could not find the facts on any page."
         )
 
     if embed and graph.num_nodes:

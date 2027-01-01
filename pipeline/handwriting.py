@@ -148,12 +148,8 @@ class HandwritingEngine:
             except (ImportError, ModuleNotFoundError) as exc:
                 # Missing packages do not turn up by themselves, so remember the failure.
                 self._error = (
-                    "Handwriting model '{}' unavailable ({}). Enable it with: "
-                    "pip install transformers torch  (first use downloads the "
-                    "model, a few hundred MB; non-English models also fetch a "
-                    "tokenizer/feature-extractor repo).".format(
-                        self._cfg["id"], exc
-                    )
+                    "The offline handwriting model cannot be used ({}). Install it with: pip "
+                    "install -r requirements-handwriting.txt".format(exc)
                 )
                 self._loaded = True
                 raise RuntimeError(self._error)
@@ -161,11 +157,8 @@ class HandwritingEngine:
                 # A dropped connection or a full disk. That can pass, so leave _loaded as it is: the
                 # next page tries again, and the download goes on where it stopped.
                 raise RuntimeError(
-                    "Handwriting model '{}' could not be loaded ({}). This is "
-                    "often a transient network/download issue — try again; a "
-                    "later request will retry the download.".format(
-                        self._cfg["id"], exc
-                    )
+                    "The offline handwriting model could not be loaded ({}). Check your "
+                    "internet connection and try again.".format(exc)
                 ) from exc
 
     def _recognize(self, crop_bgr) -> str:

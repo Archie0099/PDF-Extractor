@@ -185,3 +185,19 @@ def test_public_page_says_how_long_files_are_kept(client):
 
     assert appmod.PUBLIC_TTL_SECONDS == 30 * 60
     assert "half an hour after you close the page" in client.get("/").text
+
+
+def test_messages_call_things_what_the_page_calls_them():
+    import ast
+    import re
+    from pathlib import Path
+
+    root = Path(__file__).parent.parent
+    page = (root / "static" / "index.html").read_text(encoding="utf-8")
+    texts = [n.value for f in [root / "app.py", *(root / "pipeline").glob("*.py")]
+             for n in ast.walk(ast.parse(f.read_text(encoding="utf-8")))
+             if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+    places = {m for t in texts for m in re.findall(r"in Settings, under ([^.,]+)", t)}
+    assert places and all(place in page for place in places), places
+    for t in texts:
+        assert not re.search(r"Online OCR|online OCR|GEMINI_API_KEY is", t), t

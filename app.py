@@ -229,8 +229,8 @@ async def upload(
     key = online_key.strip() or (_demo_key() if use_online else "")
     if use_online and not key:
         raise HTTPException(status_code=400, detail=(
-            "Online OCR needs a Gemini API key. Enter your free key from "
-            "aistudio.google.com, or turn Online OCR off."))
+            "This needs a free Gemini key. Add one in Settings, under Google Gemini key, or "
+            "choose another way to read handwriting."))
 
     use_handwriting = _parse_bool(handwriting)
     if use_handwriting:
@@ -400,8 +400,7 @@ async def redo_page(
         key = online_key.strip() or job.online_key or _demo_key()
         if not key:
             raise HTTPException(status_code=400, detail=(
-                "Reading with Gemini needs a free API key from aistudio.google.com. "
-                "Add it under Settings, Handwriting."))
+                "This needs a free Gemini key. Add one in Settings, under Google Gemini key."))
         how.update(online_key=key, online_model=online_model.strip(), strict=True)
     if method == "handwriting":
         from pipeline.handwriting import is_available
@@ -612,12 +611,12 @@ async def graph_build(
     if job.status not in ("done", "error"):
         raise HTTPException(
             status_code=409,
-            detail="Extraction is still running; wait for it to finish first.",
+            detail="This file is still being read. Wait until it is done.",
         )
     if job.kg_status == "building":
         raise HTTPException(
             status_code=409,
-            detail="A knowledge graph is already being built for this document.",
+            detail="The facts of this document are already being collected.",
         )
 
     okey = _resolve_kg_key(online_key, job)
@@ -625,8 +624,7 @@ async def graph_build(
         raise HTTPException(
             status_code=400,
             detail=(
-                "Building a knowledge graph needs a Gemini API key. Enter your "
-                "free key from aistudio.google.com (the same key online OCR uses)."
+                "This needs a free Gemini key. Add one in Settings, under Google Gemini key."
             ),
         )
 
@@ -637,7 +635,7 @@ async def graph_build(
     ]
     if not pages:
         raise HTTPException(
-            status_code=400, detail="No extracted text to build a graph from."
+            status_code=400, detail="There is no text in this document to find facts in."
         )
 
     mp = None
@@ -673,16 +671,16 @@ async def graph_build(
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception:
         job.kg_status = "error"
-        job.kg_error = "Knowledge-graph build failed unexpectedly."
+        job.kg_error = "The facts could not be collected. Try again."
         raise HTTPException(
-            status_code=502, detail="Knowledge-graph build failed unexpectedly."
+            status_code=502, detail="The facts could not be collected. Try again."
         )
     finally:
         # If the browser goes away, none of the above runs. Left on "building", the graph
         # of this document could never be built again.
         if job.kg_status == "building":
             job.kg_status = "error"
-            job.kg_error = "Build was interrupted before it finished; try again."
+            job.kg_error = "This was interrupted before it was done. Try again."
 
     return {
         "job_id": job_id,
@@ -709,11 +707,11 @@ async def graph_query(
     graph = job.knowledge_graph
     if graph is None:
         raise HTTPException(
-            status_code=409, detail="No knowledge graph has been built for this document yet."
+            status_code=409, detail="Find the facts of this document first."
         )
     q = (query or "").strip()
     if not q:
-        raise HTTPException(status_code=400, detail="Enter a question to search the graph.")
+        raise HTTPException(status_code=400, detail="Enter a question.")
 
     okey = _resolve_kg_key(online_key, job)  # without one, words are compared
     loop = asyncio.get_running_loop()
@@ -730,7 +728,8 @@ async def graph_query(
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     except Exception:
-        raise HTTPException(status_code=502, detail="Graph query failed unexpectedly.")
+        raise HTTPException(
+            status_code=502, detail="The question could not be answered. Try again.")
     return result
 
 
