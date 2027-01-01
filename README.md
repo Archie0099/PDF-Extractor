@@ -13,7 +13,7 @@ Live demo: https://huggingface.co/spaces/Archie0099/PDF-Extractor (a free shared
 - **Turns pages the right way up:** sideways and upside down scans are read normally.
 - **Keeps the layout:** columns are read one after the other, and tables stay tables.
 - **Exports:** searchable PDF, Word, Excel (one sheet per table), Markdown, plain text and JSON.
-- **Makes checking quick:** lines the reader is unsure of are marked and shown next to the original, one at a time.
+- **Makes checking quick:** lines the reader is unsure of are marked, with a picture of the original next to each.
 - **Twelve language choices:** English and other Latin-script languages, Chinese and Japanese work straight away. Hindi, Tamil, Telugu, Arabic, Russian, Greek, Thai and Korean each download a reading model of about 10 MB the first time.
 
 ## Run it on Windows
@@ -40,12 +40,13 @@ On Linux the steps are the same with `python3 -m venv .venv` and `.venv/bin/pyth
 ## Using it
 
 1. Drop files anywhere on the page. Pages appear as they are read.
-2. If a file shows "Check lines", click it. Each doubtful line appears under a picture of the original. Fix it if needed and press Enter.
+2. Lines the reader is unsure of are underlined in red. Beside each one stands a picture of the original and a field. Fix the text if needed and press Enter to go to the next. "Check lines" under the file name starts with the first. A table row is shown with bars between its cells, for example `Labour | 37 | | 18,300.00`, so an empty cell can be filled in the right place.
 3. Click Download and pick a format.
 
 Other things worth knowing:
 
-- **Original** shows the scanned page beside the text.
+- **Originals** at the top shows the scanned pages beside the text. Point at a line and it lights up on both sides. **Original** does the same for one page.
+- With several files open, one is shown and the others are links under its name. Search, Copy all and Download cover all of them.
 - **Read again** re-reads a single page, from its image, with Gemini, or as it was at first.
 - Repeating headers, footers and page numbers are left out of the text. Click the link under the file name to bring them back.
 - Refreshing the page does not lose your files. Closing the black window does, because the app keeps files only in memory.
@@ -53,7 +54,7 @@ Other things worth knowing:
 
 ## Handwriting and very poor scans
 
-The OCR on your own computer is built for print. It does read handwriting, but expect plenty of mistakes: on two pages of real cursive it got 82% of the characters and 56% of the words right. For better results open Settings, then "Handwriting", and turn on Google Gemini. You need a free key from https://aistudio.google.com/apikey. This sends the images of those pages to Google. Typed pages are still read on your computer. If Google's better model is busy, its lighter one reads the page. If that does not work either, or your free allowance runs out, the page is read locally instead. The page says so in each case.
+The OCR on your own computer is built for print. It does read handwriting, but expect plenty of mistakes: on two pages of real cursive it got 82% of the characters and 56% of the words right. For better results choose "with Google Gemini" after "Read handwriting", on the start page or in Settings. You need a free key from https://aistudio.google.com/apikey. This sends the images of all scanned pages to Google, not only the handwritten ones. Typed pages are still read on your computer, unless their own text is unreadable or you have turned on "Ignore built-in text". If Google's better model is busy, its lighter one reads the page. If that does not work either, or your free allowance runs out, the page is read locally instead. The page says so in each case.
 
 There is also an offline handwriting model for English. On the same pages it got 84% of the characters and 79% of the words, so notes read much better, but it takes about a minute and a half a page and needs a large extra install:
 
@@ -105,3 +106,5 @@ Tests run offline:
 ```
 
 The OCR models are PP-OCRv6 and PP-OCRv5 by the PaddleOCR team, packaged by RapidOCR (Apache 2.0).
+
+PyMuPDF is under the GNU AGPL 3.0 (or a paid licence from Artifex), and its terms also apply if you pass on or host something built on this project.
