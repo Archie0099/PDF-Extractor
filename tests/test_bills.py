@@ -133,3 +133,29 @@ def test_long_description_keeps_its_amount_in_the_table(place):
 def test_heading_over_two_columns_does_not_join_them():
     got = table(page_of(ROWS, heading="Quantity and price"))
     assert [r for r in got if r in ROWS] == ROWS
+
+
+@pytest.mark.parametrize("font", ["arial.ttf", "verdana.ttf", "tahoma.ttf"])
+@pytest.mark.parametrize("quantity", [True, False])
+def test_names_of_two_words_stay_in_one_column(font, quantity):
+    import os
+    import random
+
+    path = os.path.join(os.environ.get("WINDIR", ""), "Fonts", font)
+    if not os.path.exists(path):
+        pytest.skip("needs the fonts of Windows")
+    names = ["Bank charges", "Bank interest", "Cash sale", "Cash deposit", "Rent", "Electricity", "Commission", "Labour charges", "Labour tea", "Telephone bill"]
+    width, wrong = fitz.Font(fontfile=path).text_length, []
+    for seed in range(24):
+        r = random.Random(seed)
+        size, page = r.choice([9, 10, 11]), fitz.open().new_page()
+        pitch = size * r.choice([1.3, 1.5, 1.8])
+        page.insert_font(fontname="F0", fontfile=path)
+        rows = [[r.choice(names)] + ([str(r.randint(1, 99))] if quantity else []) + ["{:,.2f}".format(r.uniform(100, 99999))] for _ in range(r.randint(6, 14))]
+        for i, row in enumerate(rows):
+            page.insert_text((50, 90 + i * pitch), row[0], fontsize=size, fontname="F0")
+            for end, t in zip((260, 400) if quantity else (330,), row[1:]):
+                page.insert_text((end - width(t, fontsize=size), 90 + i * pitch), t, fontsize=size, fontname="F0")
+        if any(ln["cells"][0] not in names for ln in extract_page(page)["lines"] if ln.get("cells")):
+            wrong.append(seed)
+    assert wrong == []

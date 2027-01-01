@@ -334,32 +334,18 @@ def measure_skew(quads: np.ndarray, crops=(), texts=()) -> float:
     white space cannot influence it. ``crops`` are the pictures of the lines, ``texts``
     what was read in them.
 
-    The rows across the page say it, unless the print inside the lines knows better: two
-    lists side by side that are not level look like the rows of a tilted page."""
-    rows, (printed, spread) = _skew_of_rows(quads), _skew_of_print(quads, crops)
-    if printed is None or abs(rows - printed) <= spread:
+    The rows across the page say it. Only where the page is nothing but numbered lists, the
+    print inside the lines may know better: two lists side by side that are not level look
+    like the rows of a tilted page. Anywhere else a wrong answer would part amounts from
+    their names, and words written by hand climb or sink while their rows are level."""
+    rows = _skew_of_rows(quads)
+    if sum(1 for t in texts if _LIST_ITEM.match(t)) <= 0.8 * len(texts):
         return rows
-    # Words written by hand often climb or sink while their rows are level. Where there are
-    # figures to lose, the rows have to hold together at the tilt of the print as well.
-    figures = sum(1 for t in texts if _FIGURE.fullmatch(t))
-    if figures > 0.2 * len(texts) and _in_rows(quads, printed) < 0.5 * _in_rows(quads, rows):
-        return rows
-    return printed
+    printed, spread = _skew_of_print(quads, crops)
+    return rows if printed is None or abs(rows - printed) <= spread else printed
 
 
-_FIGURE = re.compile(r"[^A-Za-z]*\d[^A-Za-z]*")
-
-
-def _in_rows(quads: np.ndarray, angle: float) -> float:
-    """How many pairs of boxes stand in one row at this tilt, or nearly this."""
-    w, h = _side_lengths(quads)
-    flat = np.flatnonzero(w > 0.8 * h)[:400]
-    centre, height = quads[flat].mean(axis=1), float(np.median(h[flat])) if len(flat) else 1.0
-    a, b = np.triu_indices(len(flat), 1)
-    dx, dy = (centre[b] - centre[a]).T
-    dx, dy = dx[np.abs(dx) > 2 * height], dy[np.abs(dx) > 2 * height]
-    return max(float(np.exp(-((dy - dx * np.tan(np.radians(angle + d))) / (0.15 * height)) ** 2).sum())
-               for d in (-0.1, -0.05, 0.0, 0.05, 0.1))
+_LIST_ITEM = re.compile(r"\(?\d{1,3}[.)]\s*[^\W\d_]")  # "1. Cement", not "1.50"
 
 
 def _heads_and_feet(crop: np.ndarray) -> np.ndarray:

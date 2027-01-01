@@ -161,20 +161,11 @@ def _looks_like_columns(left, right, lh) -> bool:
     if aligned >= 0.95 and len(yl) == len(yr) and min(
             _median([b - a for a, b in zip(ys, ys[1:])]) for ys in (yl, yr)) > 1.5 * lh:
         return False
-    # Two lists or two tables beside each other, set with the same line spacing but not
-    # level: every line on one side is off by the same amount.
-    both_wide = len(left) / len(rl) >= 1.8 and len(right) / len(rr) >= 1.6
-    both_numbered = all(sum(1 for r in rows if _NUMBERED.match(min(r, key=lambda f: f.x0).text)) > 0.7 * len(rows)
-                        for rows in (rl, rr))
-    # A form that was filled in a little too low looks the same. Cutting it in two would part
-    # every amount from its name, so two tables have to stand nearly half a line apart.
-    two_tables = both_wide and _is_table_by_itself(rl) and _is_table_by_itself(rr)
-    if two_tables or both_numbered:
-        shift = _all_shifted([f.yc for f in fl], [f.yc for f in fr], 0.22 if both_numbered else _APART)
-        # Each table is level in itself. In a form every value is off its label.
-        uneven = [max(f.yc for f in r) - min(f.yc for f in r) for r in rl + rr if len(r) > 1]
-        if shift and (not uneven or _median(uneven) < 0.5 * shift):
-            return True
+    # Two numbered lists beside each other, with the same line spacing but not level. Two
+    # tables like that are read across: a form that was filled in too low looks the same, and
+    # cutting it in two would part every amount from its name.
+    if _counts_up(rl) and _counts_up(rr) and _all_shifted([f.yc for f in fl], [f.yc for f in fr]):
+        return True
     # Running text on both sides. Long table cells can be just as wide, but they
     # do not flow from one line into the next.
     if (cl >= 18 and cr >= 18 and filll >= 0.55 and fillr >= 0.55
@@ -193,37 +184,31 @@ def _looks_like_columns(left, right, lh) -> bool:
             and min(len(rl), len(rr)) >= 4 and dl >= 0.4 and dr >= 0.4)
 
 
-_NUMBERED = re.compile(r"\(?\d{1,3}[.)](?!\d)")
+_NUMBERED = re.compile(r"\(?(\d{1,3})[.)](?!\d)")
 
 
-def _is_table_by_itself(rows) -> bool:
-    """Do most rows have a name and a figure behind it? Names differ, units ("kg") repeat."""
-    names = []
-    for row in rows:
-        figure = [bool(_NUMBERISH.match(f.text)) for f in row]
-        name = next((i for i, f in enumerate(row) if not figure[i] and sum(ch.isalpha() for ch in f.text) > 2), None)
-        if name is not None and any(figure[name:]):
-            names.append(row[name].text)
-    return len(names) > 0.7 * len(rows) and len(set(names)) > 2
+def _counts_up(rows) -> bool:
+    """Is this a plain numbered list: 1, 2, 3 at the start of its rows, and no amounts?"""
+    found = [_NUMBERED.match(min(r, key=lambda f: f.x0).text) for r in rows]
+    numbers = [int(m[1]) for m in found if m]
+    amounts = sum(1 for r in rows if any(_NUMBERISH.match(f.text) for f in sorted(r, key=lambda f: f.x0)[1:]))
+    return len(numbers) > 0.7 * len(rows) and amounts < 0.2 * len(rows) and \
+        sum(1 for a, b in zip(numbers, numbers[1:]) if b == a + 1) >= 0.7 * (len(numbers) - 1)
 
 
-_APART = 0.38  # share of the line spacing
-
-
-def _all_shifted(ya, yb, least) -> float:
-    """By how much two sets of lines with the same spacing stand between each other, or 0 if
-    it is less than the share ``least`` of that spacing."""
+def _all_shifted(ya, yb) -> bool:
+    """Do two sets of lines have the same spacing, but stand between each other?"""
     if min(len(ya), len(yb)) < 4:
-        return 0.0
+        return False
     pa, pb = (_median([b - a for a, b in zip(ys, ys[1:])]) for ys in (ya, yb))
     pitch = min(pa, pb)
     if pitch <= 0 or abs(pa - pb) > 0.1 * pitch:
-        return 0.0
+        return False
     # Lines that one side has more than the other, at its top or foot, have no neighbour.
     shifts = [s for s in (min((abs(y - b) for b in yb)) for y in ya) if s <= 0.6 * pitch]
     usual = _median(shifts)
-    same = sum(1 for s in shifts if abs(s - usual) <= 0.12 * pitch)
-    return usual if len(shifts) >= 4 and usual >= least * pitch and same >= 0.8 * len(shifts) else 0.0
+    return len(shifts) >= 4 and usual >= 0.22 * pitch and \
+        sum(1 for s in shifts if abs(s - usual) <= 0.12 * pitch) >= 0.8 * len(shifts)
 
 
 def _flows(pieces, fill) -> bool:
@@ -749,7 +734,8 @@ def _reaching_across(rows, spans, across, lh):
     edges = sorted({v for a, b, _ in apart for v in (a.x1, b.x0)})
     for x in [(p + q) / 2 for p, q in zip(edges, edges[1:])]:
         here = [(b, n) for a, b, n in apart if a.x1 <= x <= b.x0]
-        if len(here) < 2:
+        # "Bank charges" and "Cash sale": a space between words is no column, even in line.
+        if len(here) < 2 or _median([b.x0 - a.x1 for a, b, n in apart if a.x1 <= x <= b.x0]) < 0.5 * lh:
             continue
         right = [b for b, _ in here]
         over = {id(c): n for n, r in enumerate(rows) for c in r if id(c) not in across and c.x0 < x < c.x1}
