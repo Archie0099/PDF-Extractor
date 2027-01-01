@@ -7,7 +7,6 @@ import fitz
 import numpy as np
 import pytest
 
-from pipeline import textlayer
 from pipeline.extractor import extract_page
 from tests.test_textlayer import page_with
 from tests.test_statements_and_marks import grid, right, shapes, statement

@@ -8,7 +8,7 @@ Threading rules
   * Job state is only changed on the event loop.
 
 Live updates
-  A browser tab opens ONE event stream for all of its files, identified by a
+  A browser tab opens one event stream for all of its files, identified by a
   random client id that it keeps across reloads. (One stream per file ran into
   the browser's limit of six connections per site: with seven files open, no
   button on the page worked until a file finished.) On connecting, the tab is
@@ -38,7 +38,7 @@ ONLINE_PAGES_AT_ONCE = 3
 
 # --- retention -------------------------------------------------------------
 # Finished jobs keep their PDF in memory. Jobs whose browser tab is still open are
-# NEVER dropped, and neither are jobs being read. Of the rest, those idle for too
+# never dropped, and neither are jobs being read. Of the rest, those idle for too
 # long go, and the least recently used when there are too many or they take too
 # much memory. If open tabs alone fill the memory, new files are refused.
 MAX_JOBS = 50
@@ -60,7 +60,7 @@ _AMOUNT = re.compile(r"(?:\brs\.?|\binr|[{}{}{}$])\s*\d|\d,\d{{2,3}}(?!\d)|\d\.\
 @dataclass
 class PageResult:
     page: int  # 1-based
-    source: Optional[str] = None  # text | mixed | ocr | stored | online | typed | blank
+    source: Optional[str] = None  # text | mixed | ocr | stored | handwriting | online | typed | blank
     text: str = ""
     status: str = "pending"  # pending | done | error
     error: Optional[str] = None

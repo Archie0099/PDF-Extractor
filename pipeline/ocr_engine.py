@@ -2,11 +2,11 @@
 
 One page goes through four steps:
 
-  1. DETECT text lines. Each comes back as a four-point box that may be tilted.
-  2. TURN the page upright if it was scanned sideways or upside down.
-  3. RECOGNISE each line from a crop straightened along its own box.
-  4. MEASURE the remaining tilt from the boxes, so the layout step can order
-     lines correctly.
+  1. Find the lines of text. Each comes back as a four-point box that may be tilted.
+  2. Turn the page upright if it was scanned sideways or upside down.
+  3. Read each line from a crop straightened along its own box.
+  4. Measure the remaining tilt, from the rows across the page and from the print inside
+     the lines, so that the layout step puts every amount into its row.
 
 The page pixels are never rotated by a small angle: straightening each crop
 individually keeps the glyphs sharp and cannot push text off the page edge.
@@ -17,8 +17,8 @@ offline from the first run. Other scripts download one small recognition model
 (about 10 MB) the first time they are used.
 
 Choices below that look odd were measured, not guessed:
-  * The TINY detector finds the same lines as the bigger one in a quarter of the
-    time. The tiny RECOGNISER is less accurate, so only fast mode uses it.
+  * The tiny detector finds the same lines as the bigger one in a quarter of the
+    time. The tiny recogniser is less accurate, so only fast mode uses it.
   * Lines are read one per thread, one thread per physical core. The library's
     default (batches of six on every logical core) took twice as long and three
     times the CPU for identical text.
@@ -178,7 +178,7 @@ def part_amounts(text: str) -> str:
 
 @dataclass
 class OCRLine:
-    """One recognised line. ``box`` is four (x, y) corners in the INPUT image."""
+    """One recognised line. ``box`` is four (x, y) corners in the picture it was read from."""
 
     text: str
     confidence: float

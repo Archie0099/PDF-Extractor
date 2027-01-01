@@ -6,12 +6,12 @@ OCR; both go through the same code.
 
 The work is done in three steps:
 
-  1. COLUMNS. Look for a vertical strip of white space with running text on both
+  1. Columns. Look for a vertical strip of white space with running text on both
      sides. If there is one, split the page into above / left / right / below and
      repeat inside each part. A strip that merely separates table cells or a
      label from its value is recognised as such and left alone.
-  2. ROWS. Inside each part, pieces that share a baseline form one line.
-  3. TABLES. Consecutive rows whose cells line up form a table; it is written
+  2. Rows. Inside each part, pieces that share a baseline form one line.
+  3. Tables. Consecutive rows whose cells line up form a table; it is written
      with padded columns and the individual cells are kept for export.
 """
 

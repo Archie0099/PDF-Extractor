@@ -587,14 +587,11 @@ async def export_jobs(payload: dict = Body(...)):
 
 
 # ---------------------------------------------------------------------------
-# Knowledge graph (opt-in, online) - build a per-document graph from the
-# already-extracted text, then answer queries with hybrid semantic + graph-
-# traversal retrieval. These endpoints touch no PDF and no OCR, so they run on
-# the DEFAULT thread pool (run_in_executor(None, ...)) - putting them on the
-# single OCR worker would needlessly serialize them behind live extraction.
+# Questions about a document. This needs only its text, no PDF and no OCR, so it does
+# not have to wait for the PDF thread.
 # ---------------------------------------------------------------------------
 def _resolve_kg_key(explicit: str, job) -> str:
-    """Pick the Gemini key for KG: explicit (browser) -> the job's own key -> demo."""
+    """The Gemini key to use: from the browser, else from the job, else that of the demo."""
     return (
         (explicit or "").strip()
         or (getattr(job, "online_key", "") or "").strip()
@@ -667,11 +664,10 @@ async def graph_build(
                 embed=do_embed,
             ),
         )
-        # Set the terminal state INSIDE the try so the finally below sees it.
         job.knowledge_graph = graph
         job.kg_status = "ready"
     except RuntimeError as exc:
-        # A Gemini/key/quota/network failure - actionable, single-line message.
+        # Gemini, the key or the connection. The message says which.
         job.kg_status = "error"
         job.kg_error = str(exc)
         raise HTTPException(status_code=400, detail=str(exc))
@@ -682,10 +678,8 @@ async def graph_build(
             status_code=502, detail="Knowledge-graph build failed unexpectedly."
         )
     finally:
-        # A client disconnect raises asyncio.CancelledError - a BaseException
-        # that bypasses the except clauses above (they catch only Exception).
-        # Without this, kg_status would stay stuck on "building" and 409-lock
-        # every future rebuild of this document until it's evicted. Reset it.
+        # If the browser goes away, none of the above runs. Left on "building", the graph
+        # of this document could never be built again.
         if job.kg_status == "building":
             job.kg_status = "error"
             job.kg_error = "Build was interrupted before it finished; try again."
@@ -710,7 +704,7 @@ async def graph_query(
     top_k: int = Form(6),
     hops: int = Form(2),
 ):
-    """Answer a query against a built graph: ranked entities + supporting paths."""
+    """Answer a question from the graph of a document."""
     job = _job(job_id)
     graph = job.knowledge_graph
     if graph is None:
@@ -721,7 +715,7 @@ async def graph_query(
     if not q:
         raise HTTPException(status_code=400, detail="Enter a question to search the graph.")
 
-    okey = _resolve_kg_key(online_key, job)  # optional: enables semantic search
+    okey = _resolve_kg_key(online_key, job)  # without one, words are compared
     loop = asyncio.get_running_loop()
     try:
         result = await loop.run_in_executor(
@@ -742,11 +736,7 @@ async def graph_query(
 
 @app.get("/api/graph/{job_id}")
 async def graph_get(job_id: str, full: bool = False):
-    """Return the built graph.
-
-    Default: compact node/edge lists for the canvas visualization (capped).
-    ``?full=1``: the complete entities + triples + provenance for .json export.
-    """
+    """The graph for the drawing, or all of it with ``?full=1`` for the download."""
     job = _job(job_id)
     graph = job.knowledge_graph
     if graph is None:
