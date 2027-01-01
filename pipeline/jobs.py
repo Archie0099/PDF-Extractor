@@ -334,11 +334,6 @@ def _corrected(src: dict, text: str, columns=None) -> dict:
     return ln
 
 
-def apply_edit(lines: list, text: str) -> list:
-    """Carry positions and table cells over to text the user changed freely."""
-    return [ln for ln, _ in _edited(lines, text)]
-
-
 def _table_columns(lines: list) -> dict:
     """Where the columns of each table stand in the text, ``{table: [(start, end), ...]}``.
     Needs all rows of a table, also those hidden as repeated titles: the text was padded

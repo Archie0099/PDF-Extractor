@@ -13,7 +13,7 @@ import pytest
 
 from pipeline import jobs as jobsmod
 from pipeline import online_ocr
-from pipeline.jobs import Job, JobManager, PageResult, apply_edit, manager
+from pipeline.jobs import Job, JobManager, PageResult, manager
 
 
 def typed(n=1, body=None, header=None):
@@ -153,6 +153,11 @@ def test_edit_refuses_anything_but_text(client, bad):
     finish(client, jid)
     assert client.put("/api/jobs/{}/pages/1".format(jid), json=bad).status_code == 400
     assert client.put("/api/jobs/{}/pages/9".format(jid), json={"text": "x"}).status_code == 404
+
+
+def apply_edit(lines, text):
+    """The lines after the user has changed the text of the page."""
+    return [ln for ln, _ in jobsmod._edited(lines, text)]
 
 
 def test_apply_edit_carries_table_cells():

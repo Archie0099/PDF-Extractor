@@ -149,7 +149,7 @@ def test_joined_letters_and_odd_spaces_can_be_searched():
 def test_huge_page_sizes_do_not_exhaust_memory():
     # A photo saved as a PDF with one point per pixel is four feet wide.
     page = fitz.open().new_page(width=3000, height=4000)
-    img = extractor.render_page_image(page, 300)
+    img = extractor._pixels(page, extractor.safe_zoom(page.rect, 300))
     assert max(img.shape) <= 4000
 
 
@@ -203,7 +203,7 @@ def test_dropped_connection_becomes_a_plain_message(monkeypatch):
 
     monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: Reply())
     with pytest.raises(RuntimeError):
-        online_ocr.transcribe_image_bgr(np.full((40, 40, 3), 255, np.uint8), api_key="k")
+        online_ocr.transcribe_jpeg(b"x", api_key="k")
 
 
 def test_page_is_read_locally_when_gemini_refuses(client, monkeypatch):

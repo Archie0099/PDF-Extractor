@@ -473,10 +473,3 @@ def transcribe_jpeg(
         while time.monotonic() < until:
             check()
             time.sleep(0.2)
-
-
-def transcribe_image_bgr(img_bgr: np.ndarray, *, api_key, **kwargs) -> str:
-    """Same as :func:`transcribe_jpeg`, from an OpenCV image."""
-    if is_configured(api_key):
-        _clean_key(api_key)  # complain about a bad key before doing any work
-    return transcribe_jpeg(encode_jpeg(img_bgr), api_key=api_key, **kwargs)

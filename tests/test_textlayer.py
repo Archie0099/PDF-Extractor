@@ -88,7 +88,7 @@ def test_one_small_word_is_not_mistaken_for_a_blank_page():
     src = page_with((280, 400, "7"))
     page = fitz.open().new_page(width=612, height=792)
     page.insert_image(page.rect, pixmap=src.get_pixmap(dpi=150))
-    assert not extractor._is_blank(extractor.render_page_image(page, 200))
+    assert not extractor._is_blank(extractor._pixels(page, extractor.safe_zoom(page.rect, 200)))
 
 
 def test_typed_page_with_a_picture_of_text_keeps_both():

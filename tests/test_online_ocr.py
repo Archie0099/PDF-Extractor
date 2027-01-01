@@ -1,6 +1,5 @@
 """Reading with Gemini, without going online: keys, replies, and which model is asked."""
 
-import numpy as np
 import pytest
 
 from pipeline import online_ocr
@@ -29,11 +28,10 @@ def test_clean_key_rejects_malformed_without_echoing_key(bad):
 
 
 def test_transcribe_with_malformed_key_raises_runtimeerror_not_valueerror():
-    img = np.full((10, 10, 3), 255, dtype=np.uint8)
     # http.client would raise an error with the whole key in its text, and that text was
     # shown with the page.
     with pytest.raises(RuntimeError) as ei:
-        online_ocr.transcribe_image_bgr(img, api_key="SECRETKEYPART\nx")
+        online_ocr.transcribe_jpeg(b"x", api_key="SECRETKEYPART\nx")
     assert "SECRETKEYPART" not in str(ei.value)
 
 

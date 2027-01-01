@@ -81,7 +81,7 @@ async def _lifespan(_app):
         manager.ttl = JOB_TTL_SECONDS
 
 
-app = FastAPI(title="Local PDF Extractor", lifespan=_lifespan)
+app = FastAPI(title="PDF Extractor", lifespan=_lifespan)
 
 
 class _Assets(StaticFiles):

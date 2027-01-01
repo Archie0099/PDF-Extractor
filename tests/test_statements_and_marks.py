@@ -431,8 +431,8 @@ def test_wrapping_around_a_gemini_reply_is_not_page_text():
 
 
 def test_two_amounts_with_one_space_between_them_are_two_cells():
-    from pipeline.jobs import apply_edit
     from pipeline.layout import format_rows
+    from tests.test_jobs import apply_edit
 
     rows = [["Date", "Particulars", "Withdrawal", "Deposit", "Balance"],
             ["01/03/2025", "Cheque 112", "2,385.90", "", "962,167.86"],

@@ -76,6 +76,8 @@ With a Gemini key, "Ask about this document" picks out names, amounts and facts 
 
 - Handwriting, unless you use Gemini.
 - Tables with merged cells or several lines in every cell, and columns of short lines that could just as well be a table. The text is all there, but the grid or the order can be wrong.
+- Photos of paper that curls or bulges. Rows can slip, and then an amount stands beside the wrong name. Flat paper photographed at an angle is fine.
+- Numbers that are scribbled over or badly smudged. They can be left out or lose digits without being marked, so compare such bills with the original.
 - Mathematical formulas.
 - A searchable PDF adds text to scanned pages. Typed pages are left exactly as they are, so corrections you make to them appear in the other formats only.
 - On pages read by Gemini, the hidden text in a searchable PDF is only roughly in place, because Gemini does not say where each line was.

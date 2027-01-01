@@ -1,14 +1,7 @@
-"""Desktop launcher - run the local PDF Extractor as a one-click app.
+"""Starts the app with a double-click on ``Start PDF Extractor.bat``.
 
-Double-click **Start PDF Extractor.bat** (or run
-``.venv\\Scripts\\python.exe desktop.py`` from this folder). It starts the local
-server in the background and opens the app in a new **Chrome browser window**
-(your normal browser - full address bar, zoom, bookmarks). The small launcher
-window keeps the server running; close it (or press Ctrl+C) to stop the app.
-
-Everything still runs locally - the browser is just pointed at the same server
-you get at http://localhost:8000. No extra Python dependency is needed (only the
-core requirements + a browser, which you already have).
+Runs the server in the background and opens the page in the browser. The small window
+keeps the server running: closing it stops the app.
 """
 
 import os
@@ -21,16 +14,14 @@ import urllib.request
 import uvicorn
 
 APP = "app:app"
-TITLE = "Local PDF Extractor"
+TITLE = "PDF Extractor"
 
-# Set if the background server thread dies (e.g. the port got taken in the
-# bind race) so _wait_until_up can fail fast instead of polling for the full
-# timeout.
+# Set if the server could not start, so that nobody waits for it in vain.
 _server_failed = threading.Event()
 
 
 def _free_port(preferred: int = 8000) -> int:
-    """Return an open localhost port - preferred if free, else an ephemeral one."""
+    """``preferred`` if nothing else uses it, or any other free port."""
     for candidate in (preferred, 0):
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -44,27 +35,24 @@ def _free_port(preferred: int = 8000) -> int:
 
 
 def _serve(port: int) -> None:
-    """Run uvicorn in this (background) thread.
-
-    ``install_signal_handlers`` is disabled because uvicorn can only install
-    them from the main thread.
-    """
+    """The server, in a thread of its own. Only the main thread may handle signals, so that
+    part of uvicorn is switched off."""
     config = uvicorn.Config(APP, host="127.0.0.1", port=port, log_level="warning")
     server = uvicorn.Server(config)
     server.install_signal_handlers = lambda: None
     try:
         server.run()
-    except Exception as exc:  # e.g. the port was taken in the bind race
+    except Exception as exc:  # such as a port that was just taken
         print(f"Server thread failed: {exc}")
         _server_failed.set()
 
 
 def _wait_until_up(url: str, timeout: float = 180.0) -> bool:
-    """Poll the server until it answers (it only answers after model warmup)."""
+    """Wait until the server answers, which it does once the models are loaded."""
     deadline = time.time() + timeout
     while time.time() < deadline:
         if _server_failed.is_set():
-            return False  # the server thread already died - don't wait the full timeout
+            return False  # it did not start
         try:
             urllib.request.urlopen(url, timeout=1)
             return True
@@ -74,7 +62,7 @@ def _wait_until_up(url: str, timeout: float = 180.0) -> bool:
 
 
 def _find_chrome() -> str | None:
-    """Path to Chrome (preferred) or Edge, or None for the default browser."""
+    """Where Chrome is, or else Edge, or None."""
     pf = os.environ.get("PROGRAMFILES", r"C:\Program Files")
     pf86 = os.environ.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)")
     local = os.environ.get("LOCALAPPDATA", "")
@@ -92,7 +80,7 @@ def _find_chrome() -> str | None:
 
 
 def _open_in_browser(url: str) -> None:
-    """Open url in a new full Chrome/Edge window, else the default browser."""
+    """Open the page in Chrome or Edge, or else in the default browser."""
     chrome = _find_chrome()
     if chrome:
         try:
@@ -109,7 +97,7 @@ def main() -> None:
     url = f"http://127.0.0.1:{port}/"
 
     threading.Thread(target=_serve, args=(port,), daemon=True).start()
-    print(f"Starting {TITLE} on {url} (loading models — first run is slower)...")
+    print(f"Starting {TITLE} on {url} (loading the models, the first time takes longer)...")
 
     if not _wait_until_up(url):
         print("The server did not start in time. Check the messages above.")
@@ -120,7 +108,7 @@ def main() -> None:
 
     bar = "=" * 60
     print("\n" + bar)
-    print(f"  {TITLE} is running — it opened in your browser.")
+    print(f"  {TITLE} is running. It opened in your browser.")
     print("  KEEP THIS WINDOW OPEN while you use the app.")
     print("  Close this window (or press Ctrl+C) to stop the app.")
     print(bar + "\n")

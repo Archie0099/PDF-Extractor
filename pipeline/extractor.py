@@ -53,11 +53,6 @@ def _pixels(page, zoom: float, clip=None) -> np.ndarray:
     return np.ascontiguousarray(arr[:, :, ::-1])
 
 
-def render_page_image(page, dpi: int) -> np.ndarray:
-    """The page as a BGR image."""
-    return _pixels(page, safe_zoom(page.rect, dpi))
-
-
 def _ocr_zoom(page, layer, mode: str) -> float:
     dpi = DPI_MAX if mode == "max" else DPI_FAST
     r = page.rect
