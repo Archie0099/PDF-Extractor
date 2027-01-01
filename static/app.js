@@ -1,10 +1,12 @@
 "use strict";
 
-/* Local PDF Extractor - page logic. No dependencies.
+/* PDF Extractor - page logic. No dependencies.
 
    One tab holds one live connection to the server (EventSource) that carries the
    updates for all of its files. The tab's id is kept in sessionStorage, so after
-   a refresh the server sends everything back. */
+   a refresh the server sends everything back.
+
+   One file is on the screen at a time, the others are links under its name. */
 
 (function () {
   // ---------- Basics ----------
@@ -31,16 +33,6 @@
     if (cls) e.className = cls;
     if (text != null) e.textContent = text;
     return e;
-  }
-
-  function icon(name) {
-    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-    svg.setAttribute("class", "icon");
-    svg.setAttribute("aria-hidden", "true");
-    const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
-    use.setAttribute("href", "#i-" + name);
-    svg.appendChild(use);
-    return svg;
   }
 
   const plural = (n, one, many) => n + " " + (n === 1 ? one : many || one + "s");
@@ -100,13 +92,25 @@
     const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
     document.documentElement.setAttribute("data-theme", next);
     store.set(localStorage, "theme", next);
-    files.forEach((f) => { if (f.graph && !f.el.kgVizWrap.hidden) drawGraph(f); });
+    if (current && current.graph && !current.el.kgVizWrap.hidden) drawGraph(current);
   });
 
-  $("settingsBtn").addEventListener("click", () => {
-    const open = document.body.classList.toggle("settings-open");
+  // With files open, the settings are a panel under their button.
+  function showSettings(open) {
+    document.body.classList.toggle("settings-open", open);
     $("settingsBtn").setAttribute("aria-expanded", String(open));
-    if (open) $("settings").scrollIntoView({ block: "start" });
+    if (open) $("settings").focus({ preventScroll: true });
+  }
+  const settingsOpen = () => document.body.classList.contains("settings-open");
+  $("settingsBtn").addEventListener("click", () => showSettings(!settingsOpen()));
+  $("settings").addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && settingsOpen()) { showSettings(false); $("settingsBtn").focus(); }
+  });
+  $("settings").addEventListener("focusout", (e) => { // stepped out of it with the keyboard
+    if (settingsOpen() && e.relatedTarget && !$("settings").contains(e.relatedTarget) && e.relatedTarget !== $("settingsBtn")) showSettings(false);
+  });
+  document.addEventListener("pointerdown", (e) => {
+    if (settingsOpen() && !$("settings").contains(e.target) && !$("settingsBtn").contains(e.target)) showSettings(false);
   });
 
   // ---------- Settings ----------
@@ -121,7 +125,19 @@
     sel.value = list.includes(saved) ? saved : "";
   }
 
-  const mode = () => document.querySelector('input[name="mode"]:checked').value;
+  const HOSTED = document.documentElement.hasAttribute("data-hosted");
+  const mode = () => $("modeSelect").value;
+  const useGemini = () => $("handSelect").value.startsWith("gemini");
+  const useModel = () => $("handSelect").value.endsWith("model"); // the optional offline one
+
+  function setReaders() {
+    const sel = $("handSelect"), was = sel.value;
+    sel.replaceChildren(new Option(HOSTED ? "on this server" : "on this computer", ""));
+    if (caps.handwriting) sel.add(new Option("with the offline handwriting model", "model"));
+    sel.add(new Option("with Google Gemini", "gemini"));
+    if (caps.handwriting) sel.add(new Option("with Gemini, or offline if that fails", "gemini-model"));
+    sel.value = was;
+  }
 
   function langHint() {
     const l = caps.languages.find((x) => x.code === $("langSelect").value);
@@ -141,8 +157,16 @@
       store.set(localStorage, LANG_LS, $("langSelect").value);
       langHint();
     });
-    document.querySelectorAll('input[name="mode"]').forEach((r) =>
-      r.addEventListener("change", () => { $("modeHint").hidden = mode() !== "fast"; }));
+    $("modeSelect").addEventListener("change", () => { $("modeHint").hidden = mode() !== "fast"; });
+    $("forceOcrToggle").addEventListener("change", () => {
+      $("typedStay").hidden = $("forceOcrToggle").checked;
+      $("typedGo").hidden = !$("forceOcrToggle").checked;
+    });
+    setReaders();
+    $("handSelect").addEventListener("change", () => {
+      $("modelHint").hidden = !useModel();
+      if (useGemini() && !haveGemini()) $("keyBox").open = true;
+    });
     fetch("/api/capabilities").then((r) => r.json()).then((c) => {
       caps = c;
       const sel = $("langSelect");
@@ -150,7 +174,7 @@
       const saved = store.get(localStorage, LANG_LS);
       sel.value = c.languages.some((l) => l.code === saved) ? saved : "en";
       langHint();
-      $("handwritingRow").hidden = !c.handwriting;
+      setReaders();
       $("onlineDemoNote").hidden = !c.online_demo;
     }).catch(() => {});
   }
@@ -244,6 +268,7 @@
     const file = {
       key: newId(), id: null, name, total: 0, processed: 0, status: "pending", rev: -1,
       removeHeaders: true, headerLines: 0, hidden: 0, pages: new Map(), el, times: [], graph: null,
+      locked: false, scroll: 0, link: make("button", "t"),
     };
     el.name.textContent = name;
     el.name.title = name;
@@ -253,18 +278,55 @@
     el.headers.addEventListener("click", () => toggleHeaders(file));
     el.review.addEventListener("click", () => startReview(file));
     el.unlock.addEventListener("submit", (e) => { e.preventDefault(); unlock(file); });
+    el.moreInfo = make("span");
+    file.link.type = "button";
+    file.link.append(make("span", "link-name", name), el.moreInfo);
+    file.link.title = name;
+    file.link.addEventListener("click", () => { showFile(file); el.name.focus({ preventScroll: true }); });
+    $("others").appendChild(file.link);
     setupGraph(file);
     files.set(file.key, file);
     $("filesContainer").appendChild(el.root);
+    if (!current) showFile(file);
     layoutChanged();
     return file;
   }
 
+  let current = null; // the file on the screen
+
+  function showFile(file) {
+    if (file === current) return;
+    if (opened) closeNote(false);
+    if (current) current.scroll = window.scrollY;
+    current = file;
+    files.forEach((f) => { f.el.root.hidden = f !== file; f.link.hidden = f === file; });
+    if (!file) return;
+    file.el.others.appendChild($("others"));
+    window.scrollTo(0, file.scroll);
+    if (file.id) store.set(sessionStorage, "pdfx_file", file.id);
+    if (file.graph && !file.el.kgVizWrap.hidden) drawGraph(file); // it could not be measured while hidden
+  }
+
+  // What stands behind a file's name in the list of the others.
+  function refreshLink(file) {
+    const doubt = doubtful(file).length;
+    const state = file.locked ? "locked" : {
+      pending: file.id ? "waiting" : "opening",
+      processing: "reading page " + Math.min(file.processed + 1, file.total) + " of " + file.total,
+      done: doubt ? doubt + " to check" : "", error: "could not be read", cancelled: "stopped",
+    }[file.status];
+    const hits = query ? plural(hitsIn(file), "match", "matches") : "";
+    const text = [state, hits].filter(Boolean).map((s) => ", " + s).join("");
+    if (file.el.moreInfo.textContent !== text) file.el.moreInfo.textContent = text;
+    file.link.classList.toggle("look", file.locked || !!doubt || file.status === "error");
+  }
+
   function layoutChanged() {
     const any = files.size > 0;
-    $("emptyState").hidden = any;
-    $("toolbar").hidden = !any;
+    document.body.classList.toggle("has-files", any);
+    if (!any) showSettings(false);
     const several = files.size > 1;
+    $("others").hidden = !several;
     list().forEach((f) => { f.el.download.hidden = !several || !f.pages.size; });
     const some = ready().length > 0;
     $("downloadBtn").disabled = !some;
@@ -277,7 +339,8 @@
     el.dot.className = "status-dot " + status;
     el.cancel.hidden = !busy || !file.id;
     el.progress.hidden = !busy;
-    el.kgPanel.hidden = status !== "done" || !Array.from(file.pages.values()).some((p) => p.text.trim());
+    el.kgToggle.hidden = status !== "done" || !Array.from(file.pages.values()).some((p) => p.text.trim());
+    if (el.kgToggle.hidden) showQuestions(file, false);
     refreshFile(file);
     layoutChanged();
   }
@@ -304,7 +367,7 @@
     el.fill.style.width = (file.total ? Math.round((file.processed / file.total) * 100) : 0) + "%";
 
     const facts = [];
-    if (file.total) facts.push(plural(file.total, "page"));
+    if (file.total && FINISHED.includes(file.status)) facts.push(plural(file.total, "page"));
     if (file.status === "cancelled" && file.processed < file.total) facts.push("only " + file.processed + " read");
     const ocr = pages.filter((p) => ["ocr", "mixed"].includes(p.data.source)).length;
     if (ocr) facts.push(ocr === file.total ? "read by OCR" : ocr + " read by OCR");
@@ -313,7 +376,7 @@
     const bad = pages.filter((p) => p.data.status === "error").length;
     if (bad) facts.push(plural(bad, "page") + " failed");
     el.facts.textContent = facts.join(" · ");
-    el.info.hidden = !file.total;
+    el.pageNav.hidden = file.pages.size < 2;
 
     file.hidden = pages.reduce((n, p) => n + (p.data.hidden || 0), 0);
     const finished = FINISHED.includes(file.status);
@@ -325,6 +388,7 @@
     const doubt = pages.reduce((n, p) => n + p.low.length, 0);
     el.review.hidden = !doubt;
     el.review.textContent = "Check " + plural(doubt, "line");
+    refreshLink(file);
   }
 
   // ---------- Adding files ----------
@@ -333,9 +397,14 @@
     const good = all.filter((f) => /^(application\/pdf|image\/)/.test(f.type) || /\.(pdf|jpe?g|png|tiff?|bmp|webp|gif|heic|heif)$/i.test(f.name));
     if (all.length && !good.length) return toast("Only PDFs and pictures can be read.");
     if (good.length < all.length) toast(plural(all.length - good.length, "file") + " skipped: only PDFs and pictures can be read.");
-    good.forEach((f) => {
+    good.forEach((f, i) => {
       const file = addCard(f.name);
+      if (!i) {
+        showFile(file);
+        file.el.name.focus({ preventScroll: true });
+      }
       file.source = f;
+      file.settings = settingsNow();
       if (f.size > caps.max_upload_mb * 1024 * 1024) {
         return failFile(file, "This file is over the " + caps.max_upload_mb + " MB limit.");
       }
@@ -355,22 +424,24 @@
     }
   }
 
+  // A file may wait for its turn. It is read with the settings from when it was added.
+  const settingsNow = () => ({
+    mode: mode(), lang: $("langSelect").value, online: useGemini(), online_key: useGemini() ? geminiKey() : "",
+    online_model: $("onlineModel").value, handwriting: useModel(),
+    force_ocr: $("forceOcrToggle").checked, remove_headers: $("removeHeadersToggle").checked,
+  });
+
   async function upload(file, password) {
     if (file.removed) return;
-    const online = $("onlineToggle").checked;
+    if (file.settings.online && !file.settings.online_key && !caps.online_demo) {
+      return failFile(file, "Reading with Google Gemini needs a key. Add one in Settings, or choose to read handwriting " + (HOSTED ? "on this server." : "on this computer."));
+    }
     const form = new FormData();
     form.append("file", file.source, file.name);
     form.append("client", client);
-    form.append("mode", mode());
-    form.append("lang", $("langSelect").value);
-    form.append("online", online);
-    form.append("online_key", online ? geminiKey() : "");
-    form.append("online_model", $("onlineModel").value);
-    form.append("handwriting", $("handwritingToggle").checked);
-    form.append("force_ocr", $("forceOcrToggle").checked);
-    form.append("remove_headers", $("removeHeadersToggle").checked);
+    Object.entries(file.settings).forEach(([name, value]) => form.append(name, value));
     if (password) form.append("password", password);
-    file.removeHeaders = $("removeHeadersToggle").checked;
+    file.removeHeaders = file.settings.remove_headers;
     let data;
     try {
       data = await (await api("POST", "/api/upload", form)).json();
@@ -383,6 +454,7 @@
       return;
     }
     file.id = data.job_id;
+    if (file === current) store.set(sessionStorage, "pdfx_file", file.id);
     file.source = null;
     file.total = data.total_pages;
     file.el.unlock.hidden = true;
@@ -394,6 +466,7 @@
   }
 
   function askPassword(file, wrong) {
+    file.locked = true;
     file.el.unlock.hidden = false;
     file.el.unlockLabel.textContent = wrong
       ? "That password did not work. Try again."
@@ -402,12 +475,14 @@
     file.el.progress.hidden = true;
     file.el.status.textContent = "Locked";
     file.el.password.value = "";
-    file.el.password.focus();
+    if (file === current) file.el.password.focus();
+    refreshLink(file);
   }
 
   function unlock(file) {
     const pw = file.el.password.value;
     if (!pw) return;
+    file.locked = false;
     file.el.unlock.hidden = true;
     setStatus(file, "pending");
     queue.unshift(() => upload(file, pw));
@@ -421,6 +496,7 @@
   }
 
   async function stopFile(file) {
+    file.el.name.focus({ preventScroll: true }); // the button goes
     file.el.cancel.disabled = true;
     file.el.status.textContent = "Stopping";
     try { await api("POST", jobUrl(file, "/cancel")); } catch (err) {
@@ -430,14 +506,19 @@
   }
 
   function removeFile(file) {
-    const work = Array.from(file.pages.values()).filter((p) => p.data.edited || !p.el.editor.hidden).length;
+    const work = Array.from(file.pages.values()).filter((p) => p.data.edited || !p.el.editor.hidden || p.notes.some(changed)).length;
     if (work && !window.confirm("Remove " + file.name + "? Your changes to " + plural(work, "page") + " will be lost.")) return;
     file.removed = true;
     if (file.id) fetch(jobUrl(file), { method: "DELETE" }).catch(() => {});
+    const all = list(), at = all.indexOf(file), next = all[at + 1] || all[at - 1] || null;
+    if (file === current) showFile(next); // takes the list of files out of the card that goes
+    if (!next) document.querySelector("main").appendChild($("others"));
     file.el.root.remove();
+    file.link.remove();
     files.delete(file.key);
     layoutChanged();
     updateMatches();
+    (next ? next.el.name : $("dropzone")).focus({ preventScroll: true });
   }
 
   async function toggleHeaders(file) {
@@ -447,6 +528,7 @@
   }
 
   // ---------- Live connection ----------
+  const wanted = store.get(sessionStorage, "pdfx_file"); // the file that was on the screen before a refresh
   const waiting = new Map(); // events for uploads whose reply has not arrived yet
   let source = null, retry = 0;
 
@@ -520,6 +602,7 @@
       }
       file = addCard(job.filename);
       file.id = job.job_id;
+      if (file.id === wanted) showFile(file);
     }
     file.rev = job.rev;
     file.total = job.total_pages;
@@ -553,7 +636,12 @@
       let after = file.el.pages.lastElementChild;
       while (after && Number(after.dataset.n) > data.page) after = after.previousElementSibling;
       if (after) after.after(page.el.root); else file.el.pages.prepend(page.el.root);
+      let link = file.el.pageLinks.lastElementChild;
+      while (link && Number(link.dataset.n) > data.page) link = link.previousElementSibling;
+      if (link) link.after(page.link); else file.el.pageLinks.prepend(page.link);
+      if (originals) showOriginal(page, true);
     }
+    if (data.rev < page.data.rev) return; // a late answer, the page has changed since
     page.data = data;
     page.text = data.status === "done" ? data.text || "" : "";
     page.lines = data.status === "done" && data.lines ? data.lines : null;
@@ -583,16 +671,45 @@
     el.copy.disabled = off;
     el.redo.disabled = data.busy;
     el.root.classList.toggle("busy", !!data.busy);
+    const look = data.status === "error" ? "could not be read" : page.low.length ? plural(page.low.length, "line") + " to check" : "";
+    page.link.classList.toggle("look", !!look);
+    page.link.title = "Page " + page.number + (look ? ", " + look : "");
+    page.link.setAttribute("aria-label", page.link.title);
+    updateNotes(page);
     renderText(page);
+    drawBoxes(page);
   }
+
+  const cards = new WeakMap(); // page card in the document -> page
+
+  // Pages out of sight have a guessed height until they are drawn, which happens just after
+  // going there and pushes the target away. So hold on to it for a moment.
+  let going = 0;
+  function goTo(node, block) {
+    const me = ++going;
+    let left = 12;
+    (function look() {
+      if (me !== going) return;
+      node.scrollIntoView({ block });
+      if (--left) requestAnimationFrame(look);
+    })();
+  }
+  ["wheel", "touchstart", "keydown", "pointerdown"].forEach((ev) => window.addEventListener(ev, () => { going++; }, { passive: true, capture: true }));
 
   function buildPage(file, number) {
     const el = fromTemplate("pageTpl");
-    const page = { file, number, el, data: {}, text: "", lines: null, low: [], hits: 0 };
-    el.root.dataset.n = number;
-    el.num.textContent = "Page " + number;
-    el.copy.addEventListener("click", () => copyText(page.text));
-    el.original.addEventListener("click", () => toggleOriginal(page));
+    const page = { file, number, el, data: {}, text: "", lines: null, low: [], hits: 0, notes: [], parked: null, link: make("button", "", String(number)) };
+    cards.set(el.root, page);
+    el.root.dataset.n = page.link.dataset.n = number;
+    el.num.textContent = number;
+    page.link.type = "button";
+    page.link.addEventListener("click", () => {
+      goTo(el.root, "start");
+      el.heading.focus({ preventScroll: true });
+    });
+    onScreen.observe(el.root);
+    el.copy.addEventListener("click", () => copyText(page.text, unsaved([page])));
+    el.original.addEventListener("click", () => showOriginal(page, el.image.hidden));
     el.edit.addEventListener("click", () => openEditor(page));
     el.editCancel.addEventListener("click", () => closeEditor(page));
     el.editSave.addEventListener("click", () => saveEditor(page));
@@ -608,7 +725,7 @@
 
   function redoItems(page) {
     const items = [
-      { title: "From the page image", note: (document.documentElement.hasAttribute("data-hosted") ? "Without Gemini" : "On this computer") + ", in the language chosen in Settings", run: () => redo(page, "ocr") },
+      { title: "From the page image", note: (HOSTED ? "Without Gemini" : "On this computer") + ", in the language chosen in Settings", run: () => redo(page, "ocr") },
       { title: "With Google Gemini", note: haveGemini() ? "Best for handwriting. Sends this page to Google" : "Add a free key under Settings first", disabled: !haveGemini(), run: () => redo(page, "online") },
     ];
     if (caps.handwriting) items.push({ title: "Offline handwriting model", note: "Slow. More whole words right on cursive, English only", run: () => redo(page, "handwriting") });
@@ -617,7 +734,10 @@
   }
 
   async function redo(page, method) {
-    if (page.data.edited && !window.confirm("Reading page " + page.number + " again replaces the changes you made to it. Continue?")) return;
+    const typed = page.notes.filter(changed).length;
+    if ((page.data.edited || typed) && !window.confirm("Reading page " + page.number + " again replaces the changes you made to it" +
+      (typed ? ", also " + plural(typed, "correction") + " not saved yet" : "") + ". Continue?")) return;
+    page.el.heading.focus({ preventScroll: true }); // the button is off while the page is being read
     const form = new FormData();
     form.append("method", method);
     if (method !== "auto") form.append("lang", $("langSelect").value);
@@ -675,7 +795,36 @@
     return found.length;
   }
 
+  // Text that is held in place by spaces, line under line, needs letters of one width. It
+  // gives itself away by words that begin or end in the same column behind gaps of
+  // different width. Gaps that are all the same are only gaps.
+  function heldBySpaces(lines) {
+    const out = lines.map(() => false);
+    let from = 0, columns = new Map();
+    for (let i = 0; i <= lines.length; i++) {
+      if (i < lines.length && lines[i].trim()) {
+        const line = lines[i].trimEnd(), gaps = Array.from(line.matchAll(/ {2,}/g)).filter((m) => line.slice(0, m.index).trim());
+        gaps.forEach((m, k) => {
+          const wide = m[0].length, end = k + 1 < gaps.length ? gaps[k + 1].index : line.length;
+          for (const at of ["from " + (m.index + wide), "to " + end]) columns.set(at, (columns.get(at) || new Set()).add(wide));
+        });
+        continue;
+      }
+      if (Array.from(columns.values()).some((gaps) => gaps.size > 1)) out.fill(true, from, i);
+      from = i + 1;
+      columns = new Map();
+    }
+    return out;
+  }
+
   function renderText(page) {
+    const back = keepFocus(page);
+    drawText(page);
+    placeNotes(page);
+    back();
+  }
+
+  function drawText(page) {
     const box = page.el.text, data = page.data;
     page.hits = 0;
     box.classList.remove("message");
@@ -691,14 +840,21 @@
     }
     const frag = document.createDocumentFragment();
     if (!page.lines) {
-      const block = make("div", "run");
-      put(block, page.text);
+      const block = make("div", "run"), lines = page.text.split("\n"), fixed = heldBySpaces(lines);
+      for (let i = 0, j; i < lines.length; i = j) {
+        for (j = i + 1; j < lines.length && fixed[j] === fixed[i]; j++);
+        const text = lines.slice(i, j).join("\n");
+        if (i) put(block, "\n");
+        if (fixed[i]) block.appendChild(make("span", "fixed", text)); else put(block, text);
+      }
       frag.appendChild(block);
     } else {
       let run = null, table = null, tableNo = null, headed = false;
+      const fixed = heldBySpaces(page.lines.map((l) => (l.cells ? "" : l.text)));
       page.lines.forEach((ln, i) => {
         const low = page.low.includes(i);
         if (ln.cells && ln.table != null) {
+          if (!ln.cells.some(Boolean)) return; // a row the user has emptied
           run = null;
           if (table === null || tableNo !== ln.table) {
             const wrap = make("div", "table-wrap");
@@ -708,7 +864,8 @@
             tableNo = ln.table;
             headed = false;
           }
-          const tr = make("tr");
+          const tr = make("tr", "ln");
+          tr.dataset.i = i;
           ln.cells.forEach((c) => {
             const cell = make(headed ? "td" : "th");
             if (/^[\s\d.,:%/()+\-₹$€£]*\d[\s\d.,:%/()+\-]*$/.test(c)) cell.className = "num";
@@ -723,12 +880,10 @@
         table = null;
         if (!run) { run = make("div", "run"); frag.appendChild(run); }
         else run.appendChild(document.createTextNode("\n"));
-        if (low) {
-          const s = make("span", "");
-          put(s, ln.text);
-          markLow(s, page, i, true);
-          run.appendChild(s);
-        } else put(run, ln.text);
+        const s = make("span", fixed[i] ? "ln fixed" : "ln", ln.text);
+        s.dataset.i = i;
+        markLow(s, page, i, low);
+        run.appendChild(s);
       });
     }
     box.replaceChildren(frag);
@@ -739,7 +894,7 @@
     if (!low) return;
     node.classList.add("low");
     node.title = "The reader was only " + Math.round(page.lines[index].confidence * 100) + "% sure. Click to compare with the original.";
-    const open = () => startReview(page.file, page.number, index);
+    const open = () => openNote(page.notes.find((n) => n.index === index));
     node.tabIndex = 0;
     node.setAttribute("role", "button");
     node.setAttribute("aria-label", page.lines[index].text + ". Doubtful, press Enter to check");
@@ -750,20 +905,99 @@
   }
 
   // ----- original page -----
-  function toggleOriginal(page) {
-    const el = page.el, show = el.image.hidden;
+  // Run something once, when an element comes near the part of the page one can see.
+  const pending = new WeakMap();
+  const near = new IntersectionObserver((entries) => entries.forEach((e) => {
+    if (!e.isIntersecting) return;
+    const fn = pending.get(e.target);
+    near.unobserve(e.target);
+    pending.delete(e.target);
+    if (fn) fn();
+  }), { rootMargin: "400px 0px" });
+  function whenNear(node, fn) { pending.set(node, fn); near.unobserve(node); near.observe(node); }
+
+  function showOriginal(page, show) {
+    const el = page.el;
     el.image.hidden = !show;
-    el.body.classList.toggle("split", show);
+    el.root.classList.toggle("split", show);
     el.original.setAttribute("aria-pressed", String(show));
-    if (!show || el.image.firstElementChild) return;
-    const msg = make("p", "hint", "Loading the page…");
-    const img = new Image();
+    if (show && !el.image.querySelector("img")) {
+      el.image.replaceChildren(make("p", "hint", "Loading the page…"));
+      whenNear(el.image, () => loadOriginal(page));
+    }
+    const back = keepFocus(page);
+    placeNotes(page); // the margin is taken now, or free again
+    back();
+  }
+
+  function loadOriginal(page) {
+    const box = page.el.image, img = new Image();
     img.alt = "Original page " + page.number;
-    img.onload = () => el.image.replaceChildren(img);
-    img.onerror = () => { el.image.replaceChildren(); msg.textContent = "The page could not be shown."; el.image.appendChild(msg); setTimeout(() => { if (msg.parentNode) msg.remove(); }, 4000); };
-    el.image.replaceChildren(msg);
+    img.onload = () => {
+      const shot = make("div", "shot");
+      shot.appendChild(img);
+      box.replaceChildren(shot);
+      drawBoxes(page);
+    };
+    img.onerror = () => box.replaceChildren(make("p", "hint", "The page could not be shown. Press Original twice to try again."));
     img.src = jobUrl(page.file, "/pages/" + page.number + "/image?dpi=130");
   }
+
+  // The places of the lines, over the picture of the page.
+  function drawBoxes(page) {
+    const shot = page.el.image.querySelector(".shot");
+    if (!shot) return;
+    shot.querySelectorAll(".hl").forEach((n) => n.remove());
+    (page.lines || []).forEach((ln, i) => {
+      if (!ln.box || !ln.text.trim()) return;
+      const [x0, y0, x1, y1] = ln.box, hl = make("span", page.low.includes(i) ? "hl doubt" : "hl");
+      hl.dataset.i = i;
+      hl.style.cssText = "left:" + (x0 * 100 - 0.6) + "%;top:" + (y0 * 100 - 0.2) + "%;width:" + ((x1 - x0) * 100 + 1.2) + "%;height:" + ((y1 - y0) * 100 + 0.4) + "%";
+      shot.appendChild(hl);
+    });
+  }
+
+  // Originals beside all pages, for all files. The browser remembers the choice.
+  let originals = store.get(localStorage, "pdfx_originals") === "1";
+  $("originalsBtn").setAttribute("aria-pressed", String(originals));
+  $("originalsBtn").addEventListener("click", () => {
+    originals = !originals;
+    store.set(localStorage, "pdfx_originals", originals ? "1" : "");
+    $("originalsBtn").setAttribute("aria-pressed", String(originals));
+    // Stay at the page one is reading, although everything above it changes its height.
+    const top = $("originalsBtn").closest("header").offsetHeight;
+    const at = current && Array.from(current.pages.values()).map((p) => p.el.root).find((r) => r.getBoundingClientRect().bottom > top + 40);
+    const y = at && at.getBoundingClientRect().top;
+    files.forEach((f) => f.pages.forEach((p) => showOriginal(p, originals)));
+    if (at && y < top) window.scrollBy(0, at.getBoundingClientRect().top - Math.max(y, top - at.offsetHeight + 40));
+  });
+
+  // Pointing at a line, or stepping to it with the keyboard, shows it on both sides.
+  let lit = [];
+  function light(page, i, onPicture) {
+    lit.forEach((n) => n.classList.remove("lit"));
+    lit = page ? Array.from(page.el.root.querySelectorAll('.ln[data-i="' + i + '"], .hl[data-i="' + i + '"]')) : [];
+    lit.forEach((n) => n.classList.add("lit"));
+    // Bring its place into view if the picture is higher than the window.
+    const spot = page && !onPicture && lit.find((n) => n.matches(".hl")), box = spot && page.el.image;
+    if (box && box.scrollHeight > box.clientHeight + 1) {
+      if (spot.offsetTop < box.scrollTop + 20 || spot.offsetTop + spot.offsetHeight > box.scrollTop + box.clientHeight - 20) {
+        box.scrollTop = spot.offsetTop - box.clientHeight / 2;
+      }
+    }
+  }
+  ["pointerover", "focusin"].forEach((ev) => $("filesContainer").addEventListener(ev, (e) => {
+    const line = e.target.closest(".ln, .hl, .line-note");
+    if (line) light(cards.get(line.closest(".page-card")), line.dataset.i, line.matches(".hl"));
+    else if (opened) light(opened.page, opened.index);
+    else light(null);
+  }));
+  $("filesContainer").addEventListener("click", (e) => {
+    const box = e.target.closest(".hl.doubt");
+    if (!box) return;
+    const page = cards.get(box.closest(".page-card"));
+    openNote(page.notes.find((n) => String(n.index) === box.dataset.i));
+  });
 
   // ----- editing -----
   function fitEditor(t) {
@@ -778,6 +1012,7 @@
     el.editor.hidden = false;
     el.text.hidden = true;
     fitEditor(el.textarea);
+    placeNotes(page);
     el.textarea.focus({ preventScroll: true });
     el.textarea.setSelectionRange(0, 0);
   }
@@ -785,6 +1020,7 @@
   function closeEditor(page) {
     page.el.editor.hidden = true;
     page.el.text.hidden = false;
+    placeNotes(page);
     page.el.edit.focus({ preventScroll: true });
   }
 
@@ -810,85 +1046,281 @@
   }
 
   // ---------- Checking doubtful lines ----------
-  const review = $("review");
-  let items = [], at = 0;
+  // Every doubtful line has a note with its picture and what was read. Notes stand in the
+  // right margin, level with their lines. Where the margin is taken by the original, or the
+  // screen is too narrow for one, a note opens right under its line instead.
+  const wide = window.matchMedia("(min-width: 1051px)"); // the same width as in styles.css
+  let opened = null;  // the note one is working on
+  let holder = null;  // what carries it when it stands in the text
 
-  function startReview(file, pageNo, index) {
-    items = [];
-    Array.from(file.pages.values()).sort((a, b) => a.number - b.number).forEach((p) =>
-      p.low.forEach((i) => items.push({ page: p, index: i, was: p.lines[i].text })));
-    at = 0;
-    if (pageNo) {
-      const k = items.findIndex((it) => it.page.number === pageNo && (index == null || it.index === index));
-      if (k > 0) at = k;
-    }
-    if (!items.length) return;
-    if (!review.open) review.showModal();
-    showItem();
+  const inMargin = (page) => wide.matches && page.el.image.hidden;
+  const sorted = (file) => Array.from(file.pages.values()).sort((a, b) => a.number - b.number);
+  const doubtful = (file) => sorted(file).flatMap((p) => p.notes);
+  const changed = (note) => note.el.text.value !== note.shown;
+
+  // A table row is shown with bars between its cells, so that empty ones can be seen and
+  // filled, and the server is told what stands in each column.
+  const barFor = (cells) => ["|", "||", "\u00a6"].find((bar) => !cells.some((c) => c.includes(bar))) || "|||";
+  const asShown = (ln) => (ln.cells ? ln.cells.join(" " + barFor(ln.cells) + " ") : ln.text);
+
+  // What to send for a note: ``{ text }``, ``{ text, cells }``, or null with a message.
+  function correction(note) {
+    const typed = note.el.text.value, cells = note.cells;
+    if (!changed(note)) return { text: note.was };
+    if (!cells) return { text: typed };
+    if (cells.length === 1) return { text: typed, cells: [typed.trim()] };
+    const now = typed.split(barFor(cells)).map((c) => c.trim());
+    if (now.length === cells.length) return { text: typed, cells: now };
+    toast("Not saved. This row has " + cells.length + " columns, so it needs " + plural(cells.length - 1, "bar") + " ( " + barFor(cells) + " ) between them. An empty cell stays empty.");
+    return null;
   }
 
-  // Line numbers can shift if the page changes; find the line again by its text.
-  function locate(it) {
-    const lines = it.page.lines || [];
-    if (lines[it.index] && lines[it.index].text === it.was) return it.index;
-    return lines.findIndex((l) => l.text === it.was && typeof l.confidence === "number" && l.confidence < LOW);
+  // True if the keyboard is not in use anywhere else than inside ``place``.
+  const nobodyTypes = (place) => document.activeElement === document.body || place.contains(document.activeElement);
+
+  function buildNote(page, ln) {
+    const el = fromTemplate("noteTpl"), note = { page, el, key: "", index: -1, was: ln.text, cells: ln.cells, shown: "", pieces: 0 };
+    note.shown = el.text.value = asShown(ln);
+    note.shown = el.text.value; // as the field gives it back
+    el.bars.hidden = !(ln.cells && ln.cells.length > 1);
+    el.text.setAttribute("aria-label", "What the line says, page " + page.number);
+    el.text.addEventListener("focus", () => { if (opened !== note) openNote(note, true); });
+    el.head.addEventListener("click", (e) => { if (opened !== note && !el.close.contains(e.target)) openNote(note); });
+    el.text.addEventListener("input", () => { fitNote(note); headNote(note); });
+    el.text.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); acceptNote(note); } });
+    el.root.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); closeNote(true); } });
+    el.ok.addEventListener("click", () => acceptNote(note));
+    el.skip.addEventListener("click", () => nextNote(page.file, page.number, note.index));
+    el.close.addEventListener("click", () => closeNote(true));
+    return note;
   }
 
-  function showItem() {
-    while (at < items.length && locate(items[at]) < 0) at++;
-    if (at >= items.length) {
-      const left = items.length ? items[0].page.file : null;
-      review.close();
-      if (left) {
-        const n = list().includes(left) ? Array.from(left.pages.values()).reduce((s, p) => s + p.low.length, 0) : 0;
-        toast(n ? plural(n, "line") + " still to check." : "All lines checked.");
-      }
+  // Bring the notes of a page up to date with its doubtful lines. A note that stays keeps
+  // its field, so nothing that is being typed gets lost. A line is known by its text and its
+  // place on the page: two lines can read the same, and line numbers shift.
+  function updateNotes(page) {
+    if (page.data.busy) { // kept aside: if the reading fails, the page comes back as it was
+      page.parked = page.parked || page.notes;
+      page.notes = [];
+      if (opened && opened.page === page) closeNote(false);
       return;
     }
-    const it = items[at], i = locate(it), ln = it.page.lines[i];
-    $("reviewTitle").textContent = "Line " + (at + 1) + " of " + items.length + ", page " + it.page.number;
-    $("reviewText").value = ln.text;
-    const img = $("reviewImg"), msg = $("reviewImgMsg");
-    img.hidden = true;
-    msg.hidden = false;
-    msg.textContent = "Loading the original…";
-    if (ln.box) {
-      const [x0, y0, x1, y1] = ln.box, h = y1 - y0, w = x1 - x0;
-      const px = Math.max(0.012, w * 0.03), py = Math.max(0.003, h * 0.3);
-      const box = [x0 - px, y0 - py, x1 + px, y1 + py].map((v) => Math.min(1, Math.max(0, v)).toFixed(4));
-      const url = jobUrl(it.page.file, "/pages/" + it.page.number + "/image?dpi=220&box=" + box.join(","));
-      img.onload = () => { img.hidden = false; msg.hidden = true; };
-      img.onerror = () => { msg.textContent = "The original could not be shown."; };
-      img.src = url;
-    } else msg.textContent = "The position of this line is not known.";
-    $("reviewText").focus();
-    $("reviewText").select();
+    const left = page.parked || page.notes;
+    page.parked = null;
+    const old = left.slice();
+    page.notes = page.low.map((i) => {
+      const ln = page.lines[i], key = ln.text + "\n" + (ln.box || ["line", i]).join();
+      const k = left.findIndex((n) => n.key === key);
+      const note = k < 0 ? buildNote(page, ln) : left.splice(k, 1)[0];
+      note.key = key;
+      note.index = note.el.root.dataset.i = i;
+      return note;
+    });
+    if (opened && old.includes(opened) && !page.notes.includes(opened)) closeNote(false);
+    page.notes.forEach(headNote);
   }
 
-  async function acceptItem() {
-    const it = items[at];
-    if (!it || $("reviewOk").disabled) return;
-    const i = locate(it), text = $("reviewText").value;
-    $("reviewOk").disabled = true;
+  function headNote(note) {
+    const all = opened === note ? doubtful(note.page.file) : [];
+    note.el.sure.textContent = Math.round(note.page.lines[note.index].confidence * 100) + "% sure";
+    note.el.count.textContent = (all.length > 1 ? ", line " + (all.indexOf(note) + 1) + " of " + all.length : "") +
+      (note.el.text.readOnly ? ", saving" : changed(note) ? ", not saved yet" : "");
+  }
+
+  function placeNotes(page) {
+    const el = page.el, margin = inMargin(page), box = el.notes;
+    const shown = margin ? page.notes : [];
+    if (holder && holder.page === page) { holder.node.remove(); holder = null; }
+    const roots = new Set(shown.map((n) => n.el.root));
+    Array.from(box.children).forEach((n) => { if (!roots.has(n)) n.remove(); });
+    let at = box.firstElementChild;
+    shown.forEach((n) => { // only what is not in its place is moved: moving takes the focus away
+      if (n.el.root === at) at = at.nextElementSibling; else box.insertBefore(n.el.root, at);
+      if (!n.pieces) whenNear(n.el.shot, () => loadShot(n));
+    });
+    if (!margin && opened && opened.page === page) putInText(opened);
+    if (margin) levelNotes(page);
+  }
+
+  function putInText(note) {
+    const el = note.page.el, line = !el.text.hidden && el.text.querySelector('.ln[data-i="' + note.index + '"]');
+    let node = make("div", "note-row");
+    if (line && line.tagName === "TR") {
+      node = make("tr", "note-row");
+      const cell = make("td");
+      cell.colSpan = Math.max(1, ...Array.from(line.parentNode.children, (r) => r.children.length));
+      cell.appendChild(note.el.root);
+      node.appendChild(cell);
+      line.after(node);
+    } else {
+      node.appendChild(note.el.root);
+      if (!line) el.slot.appendChild(node); // the page is being edited
+      else (line.nextSibling || line).after(node); // behind the line break
+    }
+    holder = { page: note.page, node };
+  }
+
+  // Level with the line, or below the note before it. Where that would carry notes far away
+  // from their lines, all but the open one are cut down to one line of text.
+  const NOTE_HEIGHT = 170, TOO_FAR = 300;
+  function levelNotes(page) {
+    if (!page.visible || !inMargin(page) || !page.notes.length) return;
+    const box = page.el.notes, from = box.getBoundingClientRect().top;
+    const want = page.notes.map((n) => {
+      const line = page.el.text.querySelector('.ln[data-i="' + n.index + '"]');
+      return { node: n.el.root, top: line ? Math.max(0, line.getBoundingClientRect().top - from - 4) : 0 };
+    });
+    let y = 0, far = 0;
+    want.forEach((w) => { y = Math.max(y, w.top); far = Math.max(far, y - w.top); y += NOTE_HEIGHT; });
+    box.classList.toggle("dense", far > TOO_FAR);
+    want.forEach((w) => { w.high = w.node.offsetHeight; });
+    y = 0;
+    want.forEach((w, k) => {
+      const gap = Math.max(k ? (far > TOO_FAR ? 0 : 18) : 0, w.top - y);
+      w.node.style.marginTop = gap + "px";
+      y += gap + w.high;
+    });
+  }
+  const onScreen = new IntersectionObserver((entries) => entries.forEach((e) => {
+    const page = cards.get(e.target);
+    page.visible = e.isIntersecting;
+    if (page.visible) { page.notes.forEach(fitNote); levelNotes(page); }
+  }), { rootMargin: "200px 0px" });
+  window.addEventListener("resize", () => {
+    files.forEach((f) => f.pages.forEach((p) => { if (p.visible) { p.notes.forEach(fitNote); levelNotes(p); } }));
+    if (current && current.graph && !current.el.kgVizWrap.hidden) drawGraph(current);
+  });
+  wide.addEventListener("change", () => files.forEach((f) => f.pages.forEach((p) => {
+    const back = keepFocus(p);
+    placeNotes(p);
+    back();
+  })));
+
+  function fitNote(note) {
+    const t = note.el.text;
+    if (!t.offsetParent) return;
+    t.style.height = "auto";
+    t.style.height = t.scrollHeight + 2 + "px";
+  }
+
+  // The picture of the line. A long line would be too small to read in a narrow place, so
+  // it is shown in up to three pieces below each other.
+  function loadShot(note) {
+    const box = note.el.shot, line = note.page.lines && note.page.lines[note.index];
+    if (!line) return;
+    if (!line.box) {
+      note.pieces = 1;
+      return box.replaceChildren(make("p", "hint", "The position of this line is not known."));
+    }
+    const [x0, y0, x1, y1] = line.box, w = x1 - x0, py = Math.max(0.003, (y1 - y0) * 0.3);
+    const pieces = Math.min(3, Math.max(1, Math.ceil((w * 560) / (box.clientWidth || 260))));
+    if (pieces === note.pieces) return;
+    note.pieces = pieces;
+    const from = x0 - Math.max(0.012, w * 0.03), size = (w + 2 * Math.max(0.012, w * 0.03)) / pieces;
+    if (!box.firstChild) box.replaceChildren(make("p", "hint", "Loading the original…"));
+    const pictures = Array.from({ length: pieces }, (_, k) => {
+      const img = new Image(), over = 0.02; // a word cut in two is whole in one of the pieces
+      img.alt = k ? "" : "This line in the original document";
+      const part = [from + k * size - (k ? over : 0), y0 - py, from + (k + 1) * size + (k < pieces - 1 ? over : 0), y1 + py];
+      img.src = jobUrl(note.page.file, "/pages/" + note.page.number + "/image?dpi=220&box=" + part.map((v) => Math.min(1, Math.max(0, v)).toFixed(4)).join(","));
+      return img;
+    });
+    Promise.all(pictures.map((img) => new Promise((ok, no) => { img.onload = ok; img.onerror = no; }))).then(
+      () => { if (note.pieces === pieces) box.replaceChildren(...pictures); },
+      () => { note.pieces = 0; box.replaceChildren(make("p", "hint", "The original could not be shown.")); },
+    ).then(() => levelNotes(note.page));
+  }
+
+  // ``there``: the user has clicked into the note already, so leave the focus alone.
+  function openNote(note, there) {
+    if (!note) return;
+    const page = note.page;
+    showFile(page.file);
+    if (opened && opened !== note) closeNote(false);
+    opened = note;
+    note.el.root.classList.add("on");
+    placeNotes(page);
+    headNote(note);
+    loadShot(note);
+    fitNote(note);
+    levelNotes(page);
+    light(page, note.index);
+    if (there) return;
+    note.el.text.focus({ preventScroll: true });
+    note.el.text.select();
+    intoView(note.el.root);
+  }
+
+  function closeNote(refocus) {
+    const note = opened;
+    if (!note) return;
+    opened = null;
+    note.el.root.classList.remove("on");
+    if (holder) { holder.node.remove(); holder = null; }
+    light(null);
+    if (note.page.notes.includes(note)) headNote(note);
+    levelNotes(note.page);
+    const line = refocus && note.page.el.text.querySelector('.ln[data-i="' + note.index + '"]');
+    if (!line) return;
+    line.focus({ preventScroll: true });
+    intoView(line);
+  }
+
+  function intoView(node) {
+    const r = node.getBoundingClientRect(), top = document.querySelector(".app-header").offsetHeight;
+    if (r.top < top + 8 || r.bottom > window.innerHeight - 8) goTo(node, "center");
+  }
+
+  // The text of a page is drawn afresh now and then, also under a note that stands in it.
+  function keepFocus(page) {
+    const at = document.activeElement;
+    if (!opened || opened.page !== page || !opened.el.root.contains(at)) return () => {};
+    const from = at.selectionStart, to = at.selectionEnd;
+    return () => {
+      if (document.activeElement === at || !at.isConnected) return;
+      at.focus({ preventScroll: true });
+      if (typeof from === "number") at.setSelectionRange(from, to);
+    };
+  }
+
+  function startReview(file, pageNo) {
+    const all = doubtful(file);
+    openNote(all.find((n) => !pageNo || n.page.number === pageNo) || all[0]);
+  }
+
+  function nextNote(file, pageNo, index) {
+    const all = doubtful(file);
+    const next = all.find((n) => n.page.number > pageNo || (n.page.number === pageNo && n.index > index));
+    if (next) return openNote(next);
+    closeNote(false);
+    toast(all.length ? plural(all.length, "line") + " still to check." : "All lines checked.");
+    (all.length ? file.el.review : file.el.name).focus({ preventScroll: true });
+  }
+
+  async function acceptNote(note) {
+    const page = note.page, index = note.index, el = note.el;
+    if (el.ok.disabled) return;
+    const what = correction(note);
+    if (!what) return;
+    if (opened && opened !== note) closeNote(false);
+    el.ok.disabled = el.text.readOnly = true;
+    headNote(note);
     try {
-      const res = await api("POST", jobUrl(it.page.file, "/pages/" + it.page.number + "/check"), { line: i, was: it.was, text });
-      applyPage(it.page.file, await res.json());
-      refreshFile(it.page.file);
+      const res = await api("POST", jobUrl(page.file, "/pages/" + page.number + "/check"), { line: index, was: note.was, ...what });
+      const data = await res.json();
+      // Go on to the next line, unless the user has turned to something else meanwhile.
+      const goOn = current === page.file && (!opened || opened === note) && nobodyTypes(el.root);
+      applyPage(page.file, data);
+      refreshFile(page.file);
       updateMatches();
-      at++;
-      showItem();
+      if (goOn) nextNote(page.file, page.number, index);
     } catch (err) {
       toast("Not saved. " + explain(err.message));
     } finally {
-      $("reviewOk").disabled = false;
+      el.ok.disabled = el.text.readOnly = false;
+      if (page.notes.includes(note)) headNote(note);
     }
   }
-
-  $("reviewOk").addEventListener("click", acceptItem);
-  $("reviewSkip").addEventListener("click", () => { at++; showItem(); });
-  $("reviewClose").addEventListener("click", () => review.close());
-  $("reviewText").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); acceptItem(); } });
-  review.addEventListener("click", (e) => { if (e.target === review) review.close(); });
 
   // ---------- Search ----------
   let searchTimer = null, active = -1;
@@ -906,10 +1338,13 @@
     updateMatches();
   }
 
+  const hitsIn = (file) => Array.from(file.pages.values()).reduce((a, p) => a + p.hits, 0);
+
   function updateMatches() {
+    files.forEach(refreshLink);
     $("searchNav").hidden = !query;
     if (!query) return;
-    const n = list().reduce((s, f) => s + Array.from(f.pages.values()).reduce((a, p) => a + p.hits, 0), 0);
+    const n = list().reduce((s, f) => s + hitsIn(f), 0);
     if (active >= n) active = n - 1;
     $("searchCount").textContent = !n ? "No matches" : active < 0 ? plural(n, "match", "matches") : active + 1 + " of " + n;
     $("searchPrev").disabled = $("searchNext").disabled = !n;
@@ -922,7 +1357,9 @@
     pieces.forEach((m) => m.classList.remove("active"));
     active = active < 0 ? (delta > 0 ? 0 : firsts.length - 1) : (active + delta + firsts.length) % firsts.length;
     pieces.slice(firsts[active], firsts[active + 1]).forEach((m) => m.classList.add("active"));
-    pieces[firsts[active]].scrollIntoView({ block: "center" });
+    const hit = pieces[firsts[active]];
+    showFile(list().find((f) => f.el.root.contains(hit)));
+    goTo(hit, "center");
     updateMatches();
   }
 
@@ -938,8 +1375,8 @@
   $("searchNext").addEventListener("click", () => step(1));
 
   // ---------- Copy and download ----------
-  function copyText(text) {
-    const done = () => toast("Copied");
+  function copyText(text, but) {
+    const done = () => toast("Copied." + (but || ""));
     const old = () => {
       const t = make("textarea");
       t.value = text;
@@ -963,7 +1400,14 @@
     }).join("\n\n");
   }
 
-  $("copyAllBtn").addEventListener("click", () => copyText(plainText(ready())));
+  // Corrections typed into a note or an open page, but not saved.
+  function unsaved(which) {
+    const n = which.reduce((s, p) =>
+      s + p.notes.filter(changed).length + (!p.el.editor.hidden && p.el.textarea.value !== p.editing ? 1 : 0), 0);
+    return n ? " Without " + plural(n, "correction") + " not saved yet." : "";
+  }
+
+  $("copyAllBtn").addEventListener("click", () => copyText(plainText(ready()), unsaved(ready().flatMap(sorted))));
 
   function save(blob, name) {
     const a = make("a");
@@ -992,7 +1436,7 @@
 
   async function download(which, format) {
     const unread = which.reduce((n, f) => n + (FINISHED.includes(f.status) ? 0 : f.total - f.processed), 0);
-    toast(unread ? "Still reading " + plural(unread, "page") + ". This download has what is ready so far." : "Preparing your download…");
+    toast((unread ? "Still reading " + plural(unread, "page") + ". This download has what is ready so far." : "Preparing your download.") + unsaved(which.flatMap(sorted)));
     try {
       const res = await api("POST", "/api/export", { format, jobs: which.map((f) => f.id) });
       const m = /filename\*=UTF-8''([^;]+)/.exec(res.headers.get("Content-Disposition") || "");
@@ -1034,9 +1478,10 @@
   });
 
   window.addEventListener("beforeunload", (e) => {
-    // Pages being edited are the only thing a refresh would lose.
+    // Pages being edited and corrections not saved yet are all that a refresh would lose.
     const open = Array.from(document.querySelectorAll(".page-editor:not([hidden]) textarea"));
-    if (open.length || queue.length || uploading) { e.preventDefault(); e.returnValue = ""; }
+    const typed = list().some((f) => doubtful(f).some(changed));
+    if (open.length || typed || queue.length || uploading) { e.preventDefault(); e.returnValue = ""; }
   });
 
   // ---------- Questions about a document (knowledge graph) ----------
@@ -1046,8 +1491,15 @@
   };
   const colour = (t) => TYPE_COLOURS[String(t || "OTHER").toUpperCase()] || TYPE_COLOURS.OTHER;
 
+  function showQuestions(file, show) {
+    file.el.kgPanel.hidden = !show;
+    file.el.kgToggle.setAttribute("aria-expanded", String(show));
+    if (show && file.graph && !file.el.kgVizWrap.hidden) drawGraph(file);
+  }
+
   function setupGraph(file) {
     const el = file.el;
+    el.kgToggle.addEventListener("click", () => showQuestions(file, el.kgPanel.hidden));
     el.kgBuildBtn.addEventListener("click", () => buildGraph(file));
     el.kgRebuildBtn.addEventListener("click", () => buildGraph(file));
     el.kgForm.addEventListener("submit", (e) => { e.preventDefault(); askGraph(file); });
@@ -1056,14 +1508,14 @@
   }
 
   function graphStatus(file, msg, kind) {
-    file.el.kgStatus.textContent = msg;
+    file.el.kgStatus.textContent = msg ? ", " + msg[0].toLowerCase() + msg.slice(1) : "";
     file.el.kgStatus.className = "kg-status" + (kind ? " " + kind : "");
   }
 
   async function buildGraph(file) {
     const el = file.el, form = new FormData();
     if (!haveGemini()) {
-      el.kgBuildNote.textContent = "This needs a free Gemini key. Add one in Settings, under Handwriting.";
+      el.kgBuildNote.textContent = "This needs a free Gemini key. Add one in Settings, under Google Gemini key.";
       return;
     }
     form.append("job_id", file.id);
@@ -1085,7 +1537,7 @@
       if (data.pages_failed) note += " " + plural(data.pages_failed, "page") + " could not be used (Gemini was busy or refused).";
       if (data.embed_error) note += " Searching by meaning is not available, so questions match on words only.";
       el.kgBuildNote.textContent = note.trim();
-      if (data.nodes) el.kgQueryInput.focus();
+      if (data.nodes && nobodyTypes(el.kgPanel)) el.kgQueryInput.focus();
     } catch (err) {
       graphStatus(file, "Failed", "bad");
       el.kgBuildNote.textContent = explain(err.message);
@@ -1115,11 +1567,11 @@
   function pageLinks(file, pages) {
     const span = make("span", "kg-pages");
     (pages || []).filter((p) => p != null).forEach((p) => {
-      const b = make("button", "link-btn", "page " + p);
+      const b = make("button", "t plain", "page " + p);
       b.type = "button";
       b.addEventListener("click", () => {
         const page = file.pages.get(p);
-        if (page) page.el.root.scrollIntoView({ block: "start", behavior: "smooth" });
+        if (page) page.link.click();
       });
       span.appendChild(b);
     });

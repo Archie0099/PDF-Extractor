@@ -83,3 +83,20 @@ p = mixed.new_page()
 invoice(p)
 p.insert_image(fitz.Rect(60, 400, 300, 470), pixmap=src[0].get_pixmap(dpi=200, clip=fitz.Rect(50, 45, 300, 118)))
 mixed.save(path("mixed.pdf"))
+
+ROWS = [("Item", "Qty", "Rate", "Amount"), ("Paddy PR-126", "422", "1384.00", "584,048.00"),
+        ("Gunny bags", "409", "", "373,826.00"), ("Transport", "", "", "194,844.00"),
+        ("Labour", "37", "", "18,300.00"), ("Total", "", "", "1,171,018.00")]
+sheet = fitz.open()  # so badly printed that whole rows of a table with empty cells are in doubt
+p = sheet.new_page()
+p.insert_text((60, 70), "WEEKLY PURCHASE LIST", fontsize=18)
+for r, row in enumerate(ROWS):
+    for x, cell in zip((60, 260, 340, 440), row):
+        p.insert_text((x, 120 + 24 * r), cell, fontsize=12)
+small = Image.open(io.BytesIO(p.get_pixmap(dpi=120).tobytes("png"))).convert("L")
+buf = io.BytesIO()
+small.resize((300, round(300 * small.height / small.width))).save(buf, "JPEG", quality=45)
+rows = fitz.open()
+p = rows.new_page()
+p.insert_image(p.rect, stream=buf.getvalue())
+rows.save(path("list.pdf"))

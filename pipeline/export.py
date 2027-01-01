@@ -78,6 +78,8 @@ def _blocks(lines):
     for ln in lines:
         cells = ln.get("cells")
         if isinstance(cells, list) and ln.get("table") is not None:
+            if not any(cells):  # emptied by the user
+                continue
             flush()
             if table == ln["table"] and out and out[-1][0] == "table":
                 out[-1][1].append([str(c or "") for c in cells])

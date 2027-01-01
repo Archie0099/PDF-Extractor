@@ -78,6 +78,7 @@ class PageResult:
     replaced: bool = False        # the page's own (bad) text was not used
     over_scan: bool = False       # its own text is another program's reading of a scan
     busy: bool = False            # being read again on request
+    rev: int = 0                  # goes up with every change, so a late answer can be told
 
     def to_dict(self) -> dict:
         # The browser only needs line details where there is something to show:
@@ -91,7 +92,7 @@ class PageResult:
             "status": self.status, "error": self.error,
             "confidence": self.confidence, "lines": lines, "note": self.note,
             "edited": self.edited, "hidden": self.hidden, "busy": self.busy,
-            "tables": len(tables_of(self.lines or [])),
+            "tables": len(tables_of(self.lines or [])), "rev": self.rev,
         }
 
     def show(self, lines: list) -> None:
@@ -181,6 +182,16 @@ def _columns(rows: list) -> list:
         w = min(MAX_PAD, max((len(r[i]) for r in rows if i < len(r)), default=0))
         out.append((at, at + max(w, 1)))
         at += w + 2
+    return out
+
+
+def _row_text(cells: list, columns: list) -> str:
+    """A table row as text, every entry in its column, amounts to the right."""
+    out = ""
+    for cell, (a, b) in zip(cells, columns):
+        if cell:
+            at = max(a, b - len(cell)) if re.fullmatch(r"[^A-Za-z]*\d[^A-Za-z]*", cell) else a
+            out = out.ljust(max(at, len(out) + 2 if out else 0)) + cell
     return out
 
 
@@ -492,6 +503,7 @@ class JobManager:
                 q.put_nowait(tagged)
 
     def _send_page(self, job: Job, page: PageResult) -> None:
+        page.rev += 1
         self._broadcast(job, {
             "type": "progress", "processed": job.processed_pages,
             "total": job.total_pages, "page": page.to_dict(),
@@ -600,8 +612,7 @@ class JobManager:
             else:
                 note = "The Gemini limit was reached earlier in this file."
             value = jpeg = None
-            note = ("Gemini could not read this page, so it was read on this "
-                    "computer instead. " + note)
+            note = "Gemini could not read this page, so it was read without it. " + note
 
         result = await loop.run_in_executor(
             WORKER, lambda: extractor.extract_page(doc.load_page(index), **opts))
@@ -822,21 +833,36 @@ class JobManager:
         self._send_page(job, page)
         return page
 
-    def check_line(self, job: Job, number: int, index: int, was: str, text: str) -> PageResult:
+    def check_line(self, job: Job, number: int, index: int, was: str, text: str,
+                   cells: Optional[list] = None) -> PageResult:
         """The user compared one doubtful line with the original and confirmed or
-        corrected it. ``was`` guards against the page having changed meanwhile."""
+        corrected it. ``was`` guards against the page having changed meanwhile. For a
+        table row, ``cells`` says what stands in each column, and ``text`` is not used."""
         page = job.pages[number - 1]
         lines = page.lines or []
         if index < 0 or index >= len(lines) or lines[index]["text"] != was:
             raise LookupError("this page has changed")
+        columns = (page.columns or _table_columns(page.raw_lines or lines)).get(
+            lines[index].get("table"))
         text = whole_characters(" ".join(text.split("\n")))
-        if text == was:
+        same = text == was
+        if cells is not None:
+            old = lines[index].get("cells") or []
+            if len(cells) != len(old) or not columns:
+                raise ValueError("This row has {} columns.".format(len(old)))
+            cells = [whole_characters(" ".join(c.split())) for c in cells]
+            # Not by the text: behind a very long entry it is the same for two columns.
+            same = cells == old
+            text = was if same else _row_text(cells, columns)
+        if same:
             lines[index]["confidence"] = 1.0
             page.show(lines)
         else:
-            columns = (page.columns or _table_columns(page.raw_lines or lines)).get(
-                lines[index].get("table"))
             fresh = _corrected(lines[index], text, columns)
+            if cells:
+                # Also when all are empty: the row keeps its place, so that the lines below keep
+                # their numbers and the table stays whole. It is not shown and not exported.
+                fresh.update(cells=cells, table=lines[index]["table"])
             fresh.update(confidence=1.0, mine=True)
             self._commit(page, lines, [(fresh if i == index else ln, i)
                                        for i, ln in enumerate(lines)])

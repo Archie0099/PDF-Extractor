@@ -349,17 +349,24 @@ async def edit_page(job_id: str, n: int, payload: dict = Body(...)):
 
 @app.post("/api/jobs/{job_id}/pages/{n}/check")
 async def check_line(job_id: str, n: int, payload: dict = Body(...)):
-    """Confirm or correct one doubtful line: ``{"line", "was", "text"}``."""
+    """Confirm or correct one doubtful line: ``{"line", "was", "text"}``. For a table row
+    ``cells`` may give the entry of each column instead."""
     job = _job(job_id)
     page = _page(job, n)
     line, was, text = payload.get("line"), payload.get("was"), payload.get("text")
+    cells = payload.get("cells")
     if not isinstance(line, int) or not isinstance(was, str) or not isinstance(text, str) \
             or len(text) > 20_000:
         raise HTTPException(status_code=400, detail="line, was and text are required")
+    if cells is not None and not (isinstance(cells, list) and all(isinstance(c, str) for c in cells)
+                                  and sum(map(len, cells)) <= 20_000):
+        raise HTTPException(status_code=400, detail="cells must be a list of texts")
     if page.busy:
         raise HTTPException(status_code=409, detail="This page is being read again.")
     try:
-        return manager.check_line(job, n, line, was, text).to_dict()
+        return manager.check_line(job, n, line, was, text, cells).to_dict()
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
     except LookupError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
 

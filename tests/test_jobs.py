@@ -265,6 +265,119 @@ def test_checked_line_is_no_longer_doubtful():
         m.check_line(job, 1, 1, "d0ubt", "again")
 
 
+def _table_job(rows):
+    m = JobManager()
+    page = PageResult(page=1, status="done", source="ocr")
+    page.raw_lines = [dict(ln, confidence=0.5) for ln in _rows(rows)]
+    page.show(list(page.raw_lines))
+    return m, page, Job(job_id="j", filename="f", pdf_bytes=b"", total_pages=1, pages=[page], status="done")
+
+
+@pytest.mark.parametrize("n,cells", [
+    (1, ["Opening", "", "", "50,000.00"]), (1, ["Opening", "7.00", "", "50,000.00"]), (2, ["", "1.00", "2.00", ""]),
+    (3, ["A name that is much longer than its column", "", "6,000.00", "48,500.00"]), (3, ["Rent | paid", "", "", ""])])
+def test_checked_row_gets_exactly_the_cells_that_were_sent(n, cells):
+    m, page, job = _table_job(LEDGER)
+    others = [ln["cells"] for i, ln in enumerate(page.lines) if i != n]
+    m.check_line(job, 1, n, page.lines[n]["text"], "", cells)
+    assert page.lines[n]["cells"] == cells and page.lines[n]["confidence"] == 1.0
+    assert page.lines[n]["text"].split() == " ".join(cells).split()
+    assert [ln["cells"] for i, ln in enumerate(page.lines) if i != n] == others
+    # and a later change to the text of the page leaves it alone
+    text = page.text.split("\n")
+    k = 1 if n != 1 else 2
+    text[k] = text[k].replace(".00", ".50")
+    m.edit_page(job, 1, "\n".join(text), page.text)
+    assert page.lines[n]["cells"] == cells
+
+
+def test_random_rows_keep_their_columns_when_checked():
+    import random
+
+    rng = random.Random(5)
+    entry = lambda i: rng.choice(["", "", "{:,}.00".format(rng.randint(1, 999999)), str(rng.randint(1, 400))]) if i else \
+        rng.choice(["", "Rent", "Gunny bags", "Freight to Ludhiana"])
+    for _ in range(300):
+        k = rng.randint(2, 6)
+        rows = [["Head{}".format(i) for i in range(k)]] + [[entry(i) for i in range(k)] for _ in range(4)]
+        rows = [r for r in rows if any(r)]
+        m, page, job = _table_job(rows)
+        n = rng.randrange(1, len(rows)) if len(rows) > 1 else 0
+        new = [entry(i) for i in range(k)]
+        if not any(new):
+            continue
+        m.check_line(job, 1, n, page.lines[n]["text"], "", new)
+        assert page.lines[n]["cells"] == new
+        # The text says the same: every entry stands in its own column.
+        for c, (a, b) in zip(new, jobsmod._columns(rows)):
+            if c and all(len(x) <= y - z for x, (z, y) in zip(new, jobsmod._columns(rows))):
+                assert page.lines[n]["text"][a:b].strip() == c
+
+
+def test_amount_moved_behind_a_long_description_does_move():
+    # The text is padded to 44 characters at most, so it is the same for both columns.
+    rows = [["Date", "Particulars", "Debit", "Credit"],
+            ["01/03/2025", "NEFT payment to Example Traders Exampleville against bill no. 4021", "12,54,378.00", ""],
+            ["02/03/2025", "Cheque", "2,385.90", ""]]
+    m, page, job = _table_job(rows)
+    m.check_line(job, 1, 1, page.lines[1]["text"], "", rows[1][:2] + ["", "12,54,378.00"])
+    assert page.lines[1]["cells"][2:] == ["", "12,54,378.00"] and page.edited
+
+
+def test_row_emptied_while_checking_goes_and_the_table_stays_whole():
+    m, page, job = _table_job(LEDGER)
+    from pipeline import export
+    from pipeline.layout import tables_of
+
+    m.check_line(job, 1, 2, page.lines[2]["text"], "", ["", "", "", ""])
+    assert tables_of(page.lines) == [LEDGER[:2] + LEDGER[3:]]
+    md = export.to_md([{"filename": "f", "pages": [{"page": 1, "text": page.text, "lines": page.lines}]}]).decode("utf-8")
+    assert md.count("| --- | --- | --- | --- |") == 1 and "Cash sale" not in md and "Intrest" in md
+
+
+def test_row_emptied_while_the_page_is_being_edited_does_not_block_the_edit():
+    m, page, job = _table_job(LEDGER)
+    was = page.text
+    m.check_line(job, 1, 2, page.lines[2]["text"], "", ["", "", "", ""])
+    m.edit_page(job, 1, was.replace("Rent paidd", "Rent paid"), was)
+    assert "Rent paid " in page.text and "Cash sale" not in page.text
+
+
+def test_emptied_row_does_not_shift_the_numbers_of_the_lines_below():
+    twins = [["Item", "Qty"], ["Husk", "5"], ["Rice", "20"], ["Rice", "20"]]
+    m, page, job = _table_job(twins)
+    rice = page.lines[2]["text"]
+    m.check_line(job, 1, 1, page.lines[1]["text"], "", ["", ""])
+    m.check_line(job, 1, 2, rice, "", ["Rice", "28"])  # sent before the browser knew of the first
+    assert [ln["cells"] for ln in page.lines][2:] == [["Rice", "28"], ["Rice", "20"]]
+
+
+def test_every_change_to_a_page_has_a_higher_number():
+    # so that the browser can tell a late answer from a newer one
+    m, page, job = _table_job(LEDGER)
+    seen = [page.to_dict()["rev"]]
+    m.check_line(job, 1, 1, page.lines[1]["text"], page.lines[1]["text"])
+    seen.append(page.to_dict()["rev"])
+    m.edit_page(job, 1, page.text + "\nmore", page.text)
+    seen.append(page.to_dict()["rev"])
+    assert seen == sorted(set(seen))
+
+
+def test_row_that_is_only_confirmed_stays_as_it_is():
+    m, page, job = _table_job(LEDGER)
+    was = page.lines[2]["text"]
+    m.check_line(job, 1, 2, was, "", list(LEDGER[2]))
+    assert page.lines[2]["text"] == was and page.lines[2]["confidence"] == 1.0 and not page.edited
+
+
+def test_row_with_the_wrong_number_of_cells_is_refused():
+    m, page, job = _table_job(LEDGER)
+    was = page.text
+    with pytest.raises(ValueError, match="4 columns"):
+        m.check_line(job, 1, 2, page.lines[2]["text"], "", ["a", "b", "c"])
+    assert page.text == was and page.lines[2]["confidence"] == 0.5
+
+
 # --- headers --------------------------------------------------------------------------
 def test_headers_can_be_brought_back(client):
     jid = upload(client, typed(4, header="NORTHERN GRAIN UNION"))

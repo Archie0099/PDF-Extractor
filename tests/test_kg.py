@@ -21,12 +21,12 @@ from pipeline import kg
 # --------------------------- triple-response parser ---------------------------
 def test_parse_triple_payload_json_object():
     inner = json.dumps({
-        "entities": [{"name": "Archit", "type": "person"}],
-        "triples": [{"subject": "Archit", "predicate": "studies at", "object": "BITS"}],
+        "entities": [{"name": "Asha", "type": "person"}],
+        "triples": [{"subject": "Asha", "predicate": "studies at", "object": "Example"}],
     })
     payload = {"candidates": [{"content": {"parts": [{"text": inner}]}}]}
     out = kg._parse_triple_payload(payload)
-    assert out["entities"] == [{"name": "Archit", "type": "PERSON"}]  # type upper-cased
+    assert out["entities"] == [{"name": "Asha", "type": "PERSON"}]  # type upper-cased
     assert out["triples"][0]["predicate"] == "studies at"
 
 
@@ -223,13 +223,13 @@ def _fake_gemini(monkeypatch):
     def fake_extract(text, *, api_key, model=None, timeout=120):
         return {
             "entities": [
-                {"name": "Archit", "type": "PERSON"},
-                {"name": "BITS Pilani", "type": "ORG"},
-                {"name": "Hyderabad", "type": "PLACE"},
+                {"name": "Asha", "type": "PERSON"},
+                {"name": "Example College", "type": "ORG"},
+                {"name": "Exampletown", "type": "PLACE"},
             ],
             "triples": [
-                {"subject": "Archit", "predicate": "studies at", "object": "BITS Pilani"},
-                {"subject": "BITS Pilani", "predicate": "located in", "object": "Hyderabad"},
+                {"subject": "Asha", "predicate": "studies at", "object": "Example College"},
+                {"subject": "Example College", "predicate": "located in", "object": "Exampletown"},
             ],
         }
 
@@ -245,7 +245,7 @@ def _fake_gemini(monkeypatch):
 
 def test_build_graph_attaches_page_provenance(monkeypatch):
     _fake_gemini(monkeypatch)
-    g = kg.build_graph([(1, "Archit studies at BITS Pilani in Hyderabad"), (2, "")], api_key="AIzaX")
+    g = kg.build_graph([(1, "Asha studies at Example College in Exampletown"), (2, "")], api_key="AIzaX")
     assert g.num_nodes == 3 and g.num_edges == 2
     # Page 2 was empty -> skipped; every triple carries its real source page.
     assert all(t["page"] == 1 for t in g.triples)
@@ -254,11 +254,11 @@ def test_build_graph_attaches_page_provenance(monkeypatch):
 
 def test_search_lexical_finds_and_explains():
     g = kg.KnowledgeGraph()
-    g._add_triple("Archit", "studies at", "BITS Pilani", 1)
-    g._add_triple("BITS Pilani", "located in", "Hyderabad", 1)
-    res = g.search("where is BITS located", hops=2)
+    g._add_triple("Asha", "studies at", "Example College", 1)
+    g._add_triple("Example College", "located in", "Exampletown", 1)
+    res = g.search("where is Example located", hops=2)
     assert res["mode"] == "lexical"  # no vectors -> lexical seeds
-    assert "BITS Pilani" in [a["entity"] for a in res["answers"]]
+    assert "Example College" in [a["entity"] for a in res["answers"]]
     # Explainability: an answer carries supporting facts with page provenance.
     assert any(a["facts"] and a["facts"][0]["page"] == 1 for a in res["answers"])
 
@@ -271,27 +271,27 @@ def test_search_empty_query_returns_no_answers():
 
 def test_search_traversal_path_carries_pages():
     g = kg.KnowledgeGraph()
-    g._add_triple("Archit", "studies at", "BITS Pilani", 1)
-    g._add_triple("BITS Pilani", "located in", "Hyderabad", 2)
-    res = g.search("Archit", hops=2, top_k=1, max_results=10)
-    hyd = next((a for a in res["answers"] if a["entity"] == "Hyderabad"), None)
-    assert hyd is not None and hyd["hops"] == 2
+    g._add_triple("Asha", "studies at", "Example College", 1)
+    g._add_triple("Example College", "located in", "Exampletown", 2)
+    res = g.search("Asha", hops=2, top_k=1, max_results=10)
+    town = next((a for a in res["answers"] if a["entity"] == "Exampletown"), None)
+    assert town is not None and town["hops"] == 2
     # The supporting path threads pages 1 -> 2 (the chain of facts).
-    assert hyd["path_pages"] == [1, 2]
-    assert [t["predicate"] for t in hyd["path"]] == ["studies at", "located in"]
+    assert town["path_pages"] == [1, 2]
+    assert [t["predicate"] for t in town["path"]] == ["studies at", "located in"]
 
 
 def test_search_semantic_mode_with_vectors():
     g = kg.KnowledgeGraph()
-    g._add_triple("Archit", "studies at", "BITS Pilani", 1)
-    g._add_triple("BITS Pilani", "located in", "Hyderabad", 1)
-    # Give each node a vector; query vector equals BITS's vector -> BITS ranks top.
+    g._add_triple("Asha", "studies at", "Example College", 1)
+    g._add_triple("Example College", "located in", "Exampletown", 1)
+    # Give each node a vector; query vector equals Example's vector -> Example ranks top.
     vecs = np.eye(3, dtype="float32")
     g.set_vectors(vecs, model="text-embedding-004")
-    bits_id = g._index[kg._norm_key("BITS Pilani")]
-    res = g.search("anything", query_vec=vecs[bits_id], hops=1, top_k=1)
+    college_id = g._index[kg._norm_key("Example College")]
+    res = g.search("anything", query_vec=vecs[college_id], hops=1, top_k=1)
     assert res["mode"] == "semantic"
-    assert res["answers"][0]["entity"] == "BITS Pilani"
+    assert res["answers"][0]["entity"] == "Example College"
 
 
 def test_viz_and_export_dicts():
@@ -310,11 +310,11 @@ def test_search_reports_lexical_when_query_vector_dim_mismatches():
     # Vectors exist, but a wrong-dimension query vector forces a lexical fallback;
     # the reported mode must say so (diagnosability bug fix).
     g = kg.KnowledgeGraph()
-    g._add_triple("Archit", "studies at", "BITS Pilani", 1)
+    g._add_triple("Asha", "studies at", "Example College", 1)
     g.set_vectors(np.eye(g.num_nodes, dtype="float32"))
-    res = g.search("BITS", query_vec=np.ones((99,), dtype="float32"), top_k=1)
+    res = g.search("Example", query_vec=np.ones((99,), dtype="float32"), top_k=1)
     assert res["mode"] == "lexical"  # NOT "semantic" - it actually fell back
-    assert "BITS Pilani" in [a["entity"] for a in res["answers"]]
+    assert "Example College" in [a["entity"] for a in res["answers"]]
 
 
 # ---------------------- build isolation & robustness -------------------------
@@ -385,8 +385,8 @@ def test_build_graph_raises_when_every_page_fails(monkeypatch):
 
 def test_build_graph_keeps_lexical_graph_when_embeddings_fail(monkeypatch):
     def fake_extract(text, *, api_key, model=None, timeout=120):
-        return {"entities": [{"name": "Archit", "type": "PERSON"}],
-                "triples": [{"subject": "Archit", "predicate": "studies at", "object": "BITS"}]}
+        return {"entities": [{"name": "Asha", "type": "PERSON"}],
+                "triples": [{"subject": "Asha", "predicate": "studies at", "object": "Example"}]}
 
     def boom_embed(texts, **k):
         raise RuntimeError("embedding quota exceeded")
@@ -398,7 +398,7 @@ def test_build_graph_keeps_lexical_graph_when_embeddings_fail(monkeypatch):
     # The (costly) triple extraction is NOT discarded; graph works lexically.
     assert g.num_nodes == 2 and not g.has_vectors
     assert g.embed_error and "quota" in g.embed_error
-    res = g.search("BITS")
+    res = g.search("Example")
     assert res["mode"] == "lexical" and res["answers"]
 
 
@@ -464,7 +464,7 @@ def test_graph_endpoints_build_query_get(client, monkeypatch, born_digital_pdf):
     jd = client.get(f"/api/jobs/{jid}").json()
     assert "knowledge_graph" not in jd and "kg_status" not in jd
 
-    rq = client.post("/api/graph/query", data={"job_id": jid, "query": "BITS", "online_key": "AIzaTESTKEY"})
+    rq = client.post("/api/graph/query", data={"job_id": jid, "query": "Example", "online_key": "AIzaTESTKEY"})
     assert rq.status_code == 200 and rq.json()["answers"]
 
     rv = client.get(f"/api/graph/{jid}")
