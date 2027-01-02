@@ -1,18 +1,19 @@
 # Web server
-fastapi==0.111.1
-uvicorn==0.30.3
-python-multipart==0.0.9
+fastapi==0.170.9
+starlette==1.11.2
+uvicorn==0.58.0
+python-multipart==0.0.37
 # PDF and pictures
-pymupdf==1.24.9
-pikepdf==10.8.0
-pillow==12.3.0
-pillow-heif==1.8.1
+pymupdf==1.28.2
+pikepdf==10.21.0
+pillow==13.0.0
+pillow-heif==1.9.0
 # OCR (PP-OCRv6 on ONNX Runtime, CPU only)
 rapidocr==3.10.1
 onnxruntime==1.23.2
-opencv-python-headless==4.11.0.86
-numpy==1.26.4
-python-bidi==0.6.12
+opencv-python-headless==4.14.0.94
+numpy==2.6.0
+python-bidi==0.7.0
 # Exports
 python-docx==1.2.0
 openpyxl==3.1.5

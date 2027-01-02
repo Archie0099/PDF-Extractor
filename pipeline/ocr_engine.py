@@ -5,8 +5,8 @@ One page goes through four steps:
   1. Find the lines of text. Each comes back as a four-point box that may be tilted.
   2. Turn the page upright if it was scanned sideways or upside down.
   3. Read each line from a crop straightened along its own box.
-  4. Measure the remaining tilt, from the rows across the page and from the print inside
-     the lines, so that the layout step puts every amount into its row.
+  4. Measure the remaining tilt from the rows across the page, so that the layout step puts
+     every amount into its row.
 
 The page pixels are never rotated by a small angle: straightening each crop
 individually keeps the glyphs sharp and cannot push text off the page edge.

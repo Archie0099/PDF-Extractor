@@ -1,6 +1,6 @@
 """The web addresses of the app."""
 
-import fitz
+import pymupdf as fitz
 import pytest
 from fastapi.testclient import TestClient
 

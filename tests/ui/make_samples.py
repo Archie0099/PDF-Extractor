@@ -4,7 +4,7 @@ import io
 import os
 import sys
 
-import fitz
+import pymupdf as fitz
 from PIL import Image
 
 out = sys.argv[1]

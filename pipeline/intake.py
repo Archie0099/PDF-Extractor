@@ -6,7 +6,7 @@ scans saved as images. Runs on the PDF worker thread.
 
 import io
 
-import fitz  # type: ignore
+import pymupdf as fitz  # type: ignore
 
 # Damaged files are handled here; MuPDF's running commentary on them would only
 # fill the window the user keeps open.
@@ -149,6 +149,8 @@ def prepare(data: bytes, password: str = ""):
         except Exception as exc2:
             raise ValueError("corrupt: {}".format(exc2)) from exc2
     try:
+        if not doc.is_pdf:  # a web page or a Word file by the name of .pdf is opened as what it is
+            raise ValueError("corrupt: not a PDF")
         if doc.needs_pass:
             if not password:
                 raise PasswordNeeded()

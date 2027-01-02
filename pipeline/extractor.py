@@ -18,7 +18,7 @@ from collections import OrderedDict
 from dataclasses import replace
 
 import cv2
-import fitz  # type: ignore
+import pymupdf as fitz  # type: ignore
 import numpy as np
 
 from pipeline import layout, textlayer

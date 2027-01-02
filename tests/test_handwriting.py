@@ -81,7 +81,7 @@ def test_one_unreadable_line_does_not_cost_the_page(monkeypatch):
 
 def test_handwriting_lines_keep_their_place_and_order(monkeypatch):
     import cv2
-    import fitz
+    import pymupdf as fitz
 
     from pipeline import handwriting
     from pipeline.extractor import extract_page

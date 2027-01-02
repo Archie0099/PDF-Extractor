@@ -1,7 +1,7 @@
 # The optional offline handwriting model (TrOCR, English). Takes a bit over 1 GB, plus a few
 # hundred MB for the model itself, which is downloaded the first time it is used.
 
-# These two versions belong together. Newer ones did not load on Windows.
+# These two versions were tried together.
 --extra-index-url https://download.pytorch.org/whl/cpu
-torch==2.2.2
-transformers==4.40.2
+torch==2.16.0
+transformers==5.27.1

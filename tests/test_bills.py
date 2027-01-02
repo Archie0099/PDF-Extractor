@@ -3,7 +3,7 @@ parts above and below, and long descriptions that run on across empty columns.""
 
 import random
 
-import fitz
+import pymupdf as fitz
 import pytest
 
 from pipeline.extractor import extract_page
@@ -159,3 +159,23 @@ def test_names_of_two_words_stay_in_one_column(font, quantity):
         if any(ln["cells"][0] not in names for ln in extract_page(page)["lines"] if ln.get("cells")):
             wrong.append(seed)
     assert wrong == []
+
+
+@pytest.mark.parametrize("gap", [0.6, 0.8, 1.1])
+@pytest.mark.parametrize("last", ["Total for the month of May", "Total"])
+def test_total_under_a_narrow_table_does_not_join_its_columns(gap, last):
+    """Dates and numbers are all equally wide, and so are the gaps beside them. Still these are
+    wider than the spaces in the line with the total."""
+    rows = [["13-05-2026", "6267", "Cash sale", "2,243.21"], ["28-04-2026", "3307", "Diesel", "6,574.58"],
+            ["07-02-2026", "3960", "Steel rods", "6,432.98"], ["21-06-2026", "2371", "Rent", "8,031.04"],
+            ["23-12-2026", "8811", "Cement", "5,681.48"]]
+    wide = [max(fitz.get_text_length(r[c], fontsize=10) for r in rows) for c in range(4)]
+    starts = [45]
+    for w in wide[:3]:
+        starts.append(starts[-1] + w + 10 * gap)
+    page = fitz.open().new_page()
+    for i, row in enumerate(rows + [[last, "", "", "29,000.00"]]):
+        for x, cell in zip(starts[:3], row):
+            page.insert_text((x, 100 + 15 * i), cell, fontsize=10)
+        right(page, starts[3] + wide[3], 100 + 15 * i, row[3], 10)
+    assert table(page)[:5] == rows

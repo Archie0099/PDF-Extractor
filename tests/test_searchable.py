@@ -1,12 +1,12 @@
 """The searchable PDF: looks the same, and its words are where they are printed."""
 
 import cv2
-import fitz
+import pymupdf as fitz
 import numpy as np
 import pikepdf
 import pytest
 
-from pipeline import searchable
+from pipeline import searchable, textlayer
 
 
 def blank(w=400, h=300, rotate=0, crop=None):
@@ -54,9 +54,11 @@ def test_any_script_can_be_copied():
     words = ["".join(map(chr, c)) for c in ([0x917, 0x947, 0x939, 0x942, 0x901], [0x4F60, 0x597D],
                                             [0x410, 0x431, 0x432])]
     out = searchable.build(blank(), {1: [(w, box(50, 40 + 40 * i, 200, 60 + 40 * i)) for i, w in enumerate(words)]})
-    text = fitz.open(stream=out, filetype="pdf")[0].get_text()
+    page = fitz.open(stream=out, filetype="pdf")[0]
+    text = "".join(page.get_text().split())
     for w in words:
         assert w in text
+    assert [f.text for f in textlayer.inspect(page).frags] == words
 
 
 def test_tilted_line_follows_the_print():

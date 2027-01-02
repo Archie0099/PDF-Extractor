@@ -1,6 +1,6 @@
 """Judging and reading a page's own text."""
 
-import fitz
+import pymupdf as fitz
 import pytest
 
 from pipeline import textlayer
@@ -480,3 +480,250 @@ def test_print_between_two_lines_is_still_noticed():
     page.draw_line(fitz.Point(40, 299), fitz.Point(500, 299), width=0.5)
     page.draw_line(fitz.Point(40, 301 + h), fitz.Point(500, 301 + h), width=0.5)
     assert extractor._leftover(page, textlayer.inspect(page)) is not None
+
+
+@pytest.mark.parametrize("over", [0.2, 0.4, 0.7])
+@pytest.mark.parametrize("turn", [0, 90])
+def test_description_cut_off_by_the_next_column_stays_apart_from_it(over, turn):
+    """A spreadsheet saved as PDF: the end of a long description lies under the next entry."""
+    page = fitz.open().new_page()
+    rows = [("Transport from Ludhiana to the m", "4521"), ("Loading and unloading of gun", "96"),
+            ("Repairs to the truck after", "18,300.00"), ("Insurance for the whole sto", "-750.25")]
+    for i, (name, figure) in enumerate(rows):
+        x = 50 + fitz.get_text_length(name, fontsize=10) - 10 * over
+        page.insert_text((50, 100 + 15 * i), name, fontsize=10)
+        page.insert_text((x, 100 + 15 * i), figure, fontsize=10)
+    page.set_rotation(turn)
+    words = [w for f in textlayer.inspect(page).frags for w in f.text.split()]
+    for name, figure in rows:
+        assert name.split()[-1] in words and figure in words
+
+
+def test_letters_set_close_together_stay_one_word():
+    page, x = fitz.open().new_page(), 50
+    for c in "Transport AVATAR 11,011.10":
+        page.insert_text((x, 100), c, fontsize=12)
+        x += fitz.get_text_length(c, fontsize=12) - 0.12 * 12
+    assert "".join(f.text for f in textlayer.inspect(page).frags).replace(" ", "") == "TransportAVATAR11,011.10"
+
+
+@pytest.mark.parametrize("stored, glyphs", [
+    ([0x936, 0x94D, 0x930, 0x940], [0x41, 0x940]),                 # Hindi, one sign
+    ([0x9AC, 0x9CD, 0x9AF, 0x9BE, 0x982], [0x41, 0x9BE, 0x982]),   # Bengali, two
+    ([0xC2F, 0xC02], [0xC2F, 0xC02])])                             # Telugu
+def test_signs_of_a_syllable_come_out_once(stored, glyphs):
+    """Browsers store the letters of a syllable beside the glyphs that draw it."""
+    from pipeline import searchable
+
+    blank = fitz.open()
+    blank.new_page()
+    # A font in which every glyph stands for the letter of its number.
+    pdf = fitz.open(stream=searchable.build(blank.tobytes(), {1: [("x", [[50, 40], [90, 40], [90, 60], [50, 60]])]}), filetype="pdf")
+    page = pdf[0]
+    for xref in page.get_contents():
+        code = pdf.xref_stream(xref)
+        pdf.update_stream(xref, code.replace(b"<0078> Tj", "/Span<</ActualText<FEFF{}>>> BDC <{}> Tj EMC".format(
+            *("".join("%04X" % c for c in cs) for cs in (stored, glyphs))).encode()))
+    text = "".join(f.text for f in textlayer.inspect(pdf[0]).frags)
+    for sign in stored[-1:]:
+        assert text.count(chr(sign)) == 1
+
+
+def drawn(text, matrix="1 0 0 1 72 400", size=14, show="({}) Tj"):
+    """A page with this text, written with a matrix of its own."""
+    page = fitz.open().new_page()
+    page.insert_text((72, 100), "x")
+    page.parent.update_stream(page.get_contents()[0], "q BT /helv {} Tf {} Tm {} ET Q".format(
+        size, matrix, show.format(text)).encode())
+    return page
+
+
+@pytest.mark.parametrize("matrix", ["1 0 0.2 1 72 400", "1 0 0.33 1 72 400", "1 0 0.6 1 72 400"])
+def test_slanted_text_stays_whole(matrix):
+    """Programs slant a font that has no italics."""
+    assert [f.text for f in textlayer.inspect(drawn("Cash sale 1,450.00 VAT", matrix)).frags] == ["Cash sale 1,450.00 VAT"]
+
+
+@pytest.mark.parametrize("angle", [8, 12, 30, 45, 60])
+def test_tilted_stamp_stays_whole(angle):
+    import math
+
+    c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    page = drawn("CONFIDENTIAL DRAFT copy", "{0:.4f} {1:.4f} {2:.4f} {0:.4f} 72 400".format(c, s, -s), 30)
+    words = [w.text for w in textlayer._words(page, page.get_textpage(flags=textlayer._FLAGS))[0]]
+    assert words == ["CONFIDENTIAL", "DRAFT", "copy"]
+
+
+def test_words_with_ligatures_stay_whole():
+    """One glyph for two or three letters, as in every paper set with LaTeX."""
+    show = "(We study a) Tj /Span<</ActualText<FEFF006600660069>>> BDC (x) Tj EMC (ne sta) Tj " \
+           "/Span<</ActualText<FEFF00660066>>> BDC (x) Tj EMC ( pro) Tj /Span<</ActualText<FEFF00660069>>> BDC (x) Tj EMC (t) Tj"
+    assert [f.text for f in textlayer.inspect(drawn("", show=show)).frags] == ["We study affine staff profit"]
+
+
+@pytest.mark.parametrize("sign", ["-", "+", "(", chr(0x2212), chr(0x2010), chr(0x20B9), chr(0x4F60)])
+def test_figure_printed_over_a_description_keeps_its_sign_apart(sign):
+    from pipeline import searchable
+
+    blank = fitz.open()
+    blank.new_page()
+    row = [("Transport to Ludh", [[50, 40], [250, 40], [250, 60], [50, 60]]), (sign + "4471", [[246, 40], [300, 40], [300, 60], [246, 60]])]
+    page = fitz.open(stream=searchable.build(blank.tobytes(), {1: row}), filetype="pdf")[0]
+    words = [w for f in textlayer.inspect(page).frags for w in f.text.split()]
+    assert "Ludh" in words and len(words) == 4
+
+
+def test_words_in_hidden_text_stay_whole_behind_vowel_signs():
+    """In hidden text every character is equally wide, the signs of Hindi and Tamil too."""
+    from pipeline import searchable
+
+    lines = ["".join(map(chr, c)) for c in (
+        [0x917, 0x947, 0x939, 0x942, 0x901, 0x20, 0x915, 0x940, 0x20, 0x92C, 0x93F, 0x915, 0x94D, 0x930, 0x940],
+        [0xBA4, 0xBAE, 0xBBF, 0xBB4, 0xBCD, 0x20, 0xBA8, 0xBC6, 0xBB2, 0xBCD])]
+    blank = fitz.open()
+    blank.new_page()
+    hidden = [(t, [[50, 40 + 40 * i], [260, 40 + 40 * i], [260, 62 + 40 * i], [50, 62 + 40 * i]])
+              for i, t in enumerate(lines)]
+    page = fitz.open(stream=searchable.build(blank.tobytes(), {1: hidden}), filetype="pdf")[0]
+    assert [f.text for f in textlayer.inspect(page).frags] == lines
+
+
+def hidden(*lines):
+    """A page with these lines in a font in which every character is equally wide."""
+    from pipeline import searchable
+
+    blank = fitz.open()
+    blank.new_page()
+    return fitz.open(stream=searchable.build(blank.tobytes(), {1: [
+        (t, [[50, 40 + 40 * i], [260, 40 + 40 * i], [260, 62 + 40 * i], [50, 62 + 40 * i]])
+        for i, t in enumerate(lines)]}), filetype="pdf")[0]
+
+
+@pytest.mark.parametrize("syllables", [
+    [([0xC35], [0xC35]), ([0xC38, 0xC4D, 0xC24, 0xC4D, 0xC30, 0xC02], [0xE001, 0xC38, 0xE002, 0xC02])],    # Telugu
+    [([0xD35, 0xD48], [0xD48, 0xD35]), ([0xD26, 0xD4D, 0xD2F, 0xD41], [0xE001, 0xD41]), ([0xD24, 0xD3F], [0xD24, 0xD3F])],
+    [([0x1000, 0x103C, 0x1031], [0x1031, 0xE001, 0x1000]), ([0x1038], [0x1038])]])                         # Burmese
+def test_words_with_joined_letters_stay_whole(syllables):
+    """Browsers store the letters once for a whole syllable, which is drawn with other glyphs."""
+    def code_of(codes):
+        return "".join("%04X" % c for c in codes)
+
+    room = "x" * sum(len(b) for _, b in syllables)
+    page = hidden(room, "4471")
+    pdf = page.parent
+    drawn_as = "".join("/Span<</ActualText<FEFF{}>>> BDC <{}> Tj EMC ".format(code_of(a), code_of(b)) for a, b in syllables)
+    for xref in page.get_contents():
+        pdf.update_stream(xref, pdf.xref_stream(xref).replace(
+            "<{}> Tj".format("0078" * len(room)).encode(), drawn_as.encode()))
+    text = " ".join(f.text for f in textlayer.inspect(pdf[0]).frags)
+    assert text.split() == ["".join(chr(c) for a, _ in syllables for c in a), "4471"]
+
+
+def test_accents_stored_on_their_own_do_not_tear_words():
+    import unicodedata
+
+    words = unicodedata.normalize("NFD", "caf\u00e9 cr\u00e8me re\u00e7u num\u00e9ro")
+    assert [f.text for f in textlayer.inspect(hidden(words)).frags] == [words]
+
+
+@pytest.mark.parametrize("turn", [90, 180, 270])
+def test_hindi_written_sideways_on_the_sheet_stays_whole(turn):
+    line = "".join(map(chr, [0x92C, 0x948, 0x902, 0x915, 0x20, 0x917, 0x947, 0x939, 0x942, 0x901, 0x20, 0x915, 0x940]))
+    page = hidden(line)
+    move = {90: "0 1 -1 0 900 200", 180: "-1 0 0 -1 400 1000", 270: "0 -1 1 0 -600 500"}[turn]
+    pdf = page.parent
+    first = page.get_contents()[0]
+    pdf.update_stream(first, "q {} cm ".format(move).encode() + pdf.xref_stream(first))
+    last = pdf[0].get_contents()[-1]
+    pdf.update_stream(last, pdf.xref_stream(last) + b" Q")
+    layer = textlayer.inspect(pdf[0])
+    assert [f.text for f in layer.frags] == [line]
+
+
+@pytest.mark.parametrize("text, wanted", [
+    ("x\u0304\u0304", "x\u0304\u0304"),                # the mean of means
+    ("a\u0308\u0301\u0301", "a\u0308\u0301"),          # the last of two accents came twice
+    ("\u0c2f\u0c02\u0c02", "\u0c2f\u0c02"), ("\u1793\u17c6\u17c6", "\u1793\u17c6")])
+def test_only_signs_that_came_twice_are_dropped(text, wanted):
+    assert textlayer._TWICE.sub(lambda m: m[1] or m[2], text) == wanted
+
+
+def test_cut_does_not_depend_on_the_rest_of_the_page():
+    """One sign without any width used to keep the whole page from being cut."""
+    page = hidden("".join(map(chr, [0x1000, 0x103C, 0x1031, 0x1038])))
+    for i in range(4):
+        page.insert_text((50, 200 + 15 * i), "Transport from Ludhiana to", fontsize=10)
+        page.insert_text((50 + fitz.get_text_length("Transport from Ludhiana to", fontsize=10) - 4, 200 + 15 * i), "1000", fontsize=10)
+    words = [w for f in textlayer.inspect(page).frags for w in f.text.split()]
+    assert words.count("1000") == 4 and words.count("to") == 4
+
+
+def test_text_written_downwards_stays_in_its_place():
+    line = "".join(map(chr, [0x6771, 0x4EAC, 0x90FD, 0x5343, 0x4EE3, 0x7530, 0x533A]))
+    page = hidden("x")
+    pdf = page.parent
+    font = page.get_fonts()[0][0]
+    pdf.xref_set_key(font, "Encoding", "/Identity-V")
+    for xref in page.get_contents():
+        code = pdf.xref_stream(xref)
+        if b"<0078> Tj" in code:
+            pdf.update_stream(xref, "q BT 3 Tr /{} 14 Tf 1 0 0 1 300 700 Tm <{}> Tj ET Q".format(
+                page.get_fonts()[0][4], "".join("%04X" % ord(c) for c in line)).encode())
+    layer = textlayer.inspect(pdf[0])
+    assert [f.text for f in layer.frags] == [line]
+    top = page.rect.height - 700  # the writing begins here and goes down, one letter height each
+    assert abs(layer.words[0][1] - top) < 5 and abs(layer.words[0][3] - top - 7 * 14) < 5
+
+
+@pytest.mark.parametrize("line", ["." * 90, "_" * 50, "- " * 50])
+@pytest.mark.parametrize("extra", ["\u0928\u093e\u092e", "cafe\u0301"])
+def test_words_typed_over_a_dotted_line_stay_apart(line, extra):
+    """Also on a page with a word in Hindi, or with an accent of its own."""
+    page = hidden(extra)
+    page.insert_text((50, 300), "Rs.", fontsize=11)
+    page.insert_text((80, 300), line, fontsize=11)
+    for x, t in ((90, "4"), (105, "500"), (135, "only"), (165, "paid")):
+        page.insert_text((x, 299), t, fontsize=11)
+    words = [w for f in textlayer.inspect(page).frags for w in f.text.split()]
+    assert [w for w in words if w in ("4", "500", "only", "paid")] == ["4", "500", "only", "paid"]
+
+
+def test_table_rows_keep_the_ends_of_their_names():
+    """PyMuPDF leaves lines out if none of their letters has a width, and the numbers of the
+    lines below them no longer agree."""
+    rows = [("1", "9145.32"), ("2", "77.10"), ("3", "650.00")]
+    page = hidden("x")
+    pdf = page.parent
+    font = page.get_fonts()[0][4]
+    name = "/Span<</ActualText<FEFF0C38>>> BDC <0C38> Tj EMC /Span<</ActualText<FEFF0C4D0C240C4D0C300C02>>> BDC <E001E0020C02> Tj EMC"
+    code = "q BT 3 Tr /{} 11 Tf ".format(font) + " ".join(
+        "1 0 0 1 50 {0} Tm <{1}> Tj 1 0 0 1 80 {0} Tm {2} 1 0 0 1 300 {0} Tm <{3}> Tj".format(
+            700 - 15 * i, "".join("%04X" % ord(c) for c in a), name, "".join("%04X" % ord(c) for c in b))
+        for i, (a, b) in enumerate(rows)) + " ET Q"
+    for xref in page.get_contents():
+        if b"<0078> Tj" in pdf.xref_stream(xref):
+            pdf.update_stream(xref, code.encode())
+    word = "\u0c38\u0c4d\u0c24\u0c4d\u0c30\u0c02"
+    got = [w for f in textlayer.inspect(pdf[0]).frags for w in f.text.split()]
+    assert sorted(got) == sorted([x for r in rows for x in r] + [word] * 3)
+
+
+@pytest.mark.parametrize("entry", ["\u092c\u093f\u0915\u094d\u0930\u0940", "\u0c05\u0c2e\u0c4d\u0c2e\u0c15\u0c02", "\u0e02\u0e32\u0e22"])
+def test_english_description_cut_off_by_an_indian_entry_stays_apart(entry):
+    from pipeline import searchable
+
+    blank = fitz.open()
+    blank.new_page()
+    row = [("Office rent for the month", [[50, 40], [250, 40], [250, 60], [50, 60]]), (entry, [[240, 40], [330, 40], [330, 60], [240, 60]])]
+    page = fitz.open(stream=searchable.build(blank.tobytes(), {1: row}), filetype="pdf")[0]
+    assert " ".join(f.text for f in textlayer.inspect(page).frags).split() == ["Office", "rent", "for", "the", "month", entry]
+
+
+def test_page_keeps_its_text_if_the_closer_look_fails(monkeypatch):
+    def broken(tp):
+        raise KeyError("block")
+
+    monkeypatch.setattr(textlayer, "_letters", broken)
+    page = hidden("\u0928\u093e\u092e")
+    page.insert_text((50, 300), "Rs. 4 500 only", fontsize=11)
+    assert "Rs. 4 500 only" in " ".join(f.text for f in textlayer.inspect(page).frags)

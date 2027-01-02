@@ -3,7 +3,7 @@
 import io
 import random
 
-import fitz
+import pymupdf as fitz
 import pytest
 
 from pipeline import textlayer

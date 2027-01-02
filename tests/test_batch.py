@@ -2,7 +2,7 @@
 
 import sys
 
-import fitz
+import pymupdf as fitz
 
 import batch_ocr
 

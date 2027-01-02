@@ -13,7 +13,7 @@ import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
 
-import fitz
+import pymupdf as fitz
 
 from pipeline import extractor, ocr_engine
 from pipeline.layout import format_rows

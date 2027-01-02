@@ -8,7 +8,7 @@ import threading
 import time
 import zipfile
 
-import fitz
+import pymupdf as fitz
 import pytest
 
 from pipeline import jobs as jobsmod

@@ -17,7 +17,7 @@ import os
 import sys
 import traceback
 
-import fitz
+import pymupdf as fitz
 
 from pipeline.extractor import extract_page
 from pipeline.intake import prepare

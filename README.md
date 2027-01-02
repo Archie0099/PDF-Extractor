@@ -18,10 +18,10 @@ Live demo: https://huggingface.co/spaces/Archie0099/PDF-Extractor (a free shared
 
 ## Run it on Windows
 
-You need Python 3.10.
+You need Python 3.13.
 
 ```bat
-py -3.10 -m venv .venv
+py -3.13 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
@@ -35,7 +35,7 @@ To start it by hand instead:
 
 Then open http://localhost:8000.
 
-On Linux the steps are the same with `python3 -m venv .venv` and `.venv/bin/python`. It was tried on Ubuntu with Python 3.12.
+On Linux the steps are the same with `python3 -m venv .venv` and `.venv/bin/python`. It was tried on Ubuntu with Python 3.13.
 
 ## Using it
 

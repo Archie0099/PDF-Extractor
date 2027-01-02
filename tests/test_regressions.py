@@ -6,7 +6,7 @@ import urllib.error
 import urllib.request
 
 import cv2
-import fitz
+import pymupdf as fitz
 import numpy as np
 import pytest
 from PIL import Image, ImageDraw, ImageFont

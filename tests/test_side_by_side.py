@@ -4,7 +4,7 @@ across, because a form looks the same, but an amount must never leave its name."
 
 import random
 
-import fitz
+import pymupdf as fitz
 import numpy as np
 import pytest
 

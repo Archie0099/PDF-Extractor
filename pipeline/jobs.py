@@ -25,7 +25,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Optional
 
-import fitz  # type: ignore
+import pymupdf as fitz  # type: ignore
 
 from pipeline import extractor, intake
 from pipeline.layout import MAX_PAD, tables_of

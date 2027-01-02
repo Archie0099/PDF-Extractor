@@ -13,7 +13,7 @@ if _ROOT not in sys.path:
 
 def _born_digital_pdf(text_lines=None) -> bytes:
     """A typed PDF with one page."""
-    import fitz
+    import pymupdf as fitz
 
     lines = text_lines or [
         "Hello world from the text layer of this document.",

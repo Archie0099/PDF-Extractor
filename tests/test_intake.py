@@ -2,7 +2,7 @@
 
 import io
 
-import fitz
+import pymupdf as fitz
 import pytest
 from PIL import Image
 
@@ -126,3 +126,24 @@ def test_white_writing_on_transparent_background_stays_visible():
     img.save(buf, "PNG")
     dark, light = _darkest_and_lightest(buf.getvalue())
     assert dark < 60 and light > 200
+
+
+@pytest.mark.parametrize("data", [
+    b"<!DOCTYPE html><html><body><p>Hello</p></body></html>",
+    b'<svg xmlns="http://www.w3.org/2000/svg" width="90" height="90"><text x="9" y="40">Hello</text></svg>',
+    b"# Title\n\nSome text that is not a PDF at all.\n",
+    b'<?xml version="1.0"?><FictionBook><body><section><p>Hello</p></section></body></FictionBook>'])
+def test_other_kinds_of_files_are_refused(data):
+    with pytest.raises(ValueError, match="corrupt"):
+        intake.prepare(data)
+
+
+def test_word_and_excel_files_are_refused():
+    import docx
+    import openpyxl
+
+    for document in (docx.Document(), openpyxl.Workbook()):
+        out = io.BytesIO()
+        document.save(out)
+        with pytest.raises(ValueError, match="corrupt"):
+            intake.prepare(out.getvalue())

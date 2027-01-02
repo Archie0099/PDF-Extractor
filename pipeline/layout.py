@@ -305,6 +305,7 @@ class _Cell:
     text: str
     x0: float
     x1: float
+    words: Any = None  # [(x0, x1, word), ...] where that is known exactly
 
 
 def _cells(row, lh):
@@ -322,8 +323,9 @@ def _cells(row, lh):
                 glue = "" if exact else " "
                 prev.text = (prev.text + glue + f.text).strip()
                 prev.x0, prev.x1 = min(prev.x0, f.x0), max(prev.x1, f.x1)
+                prev.words = prev.words and f.words and prev.words + f.words
                 continue
-        cells.append(_Cell(f.text.strip(), f.x0, f.x1))
+        cells.append(_Cell(f.text.strip(), f.x0, f.x1, f.words))
     return [c for c in cells if c.text]
 
 
@@ -732,15 +734,15 @@ def _reaching_across(rows, spans, across, lh):
         apart += [(a, b, n) for a, b, i, j in zip(cells, cells[1:], where, where[1:]) if i == j]
     if len(apart) < 2:
         return set()
+    known = all(a.words and b.words for a, b, _ in apart)
+    space = _space(rows)
     best = None
     edges = sorted({v for a, b, _ in apart for v in (a.x1, b.x0)})
     for x in [(p + q) / 2 for p, q in zip(edges, edges[1:])]:
         here = [(b, n) for a, b, n in apart if a.x1 <= x <= b.x0]
-        # "Bank charges" and "Cash sale": a space between words is no column, even in line. It
-        # is narrow, and as wide in one row as in the next.
+        # "Bank charges" and "Cash sale": a space between words is no column, even in line.
         gaps = [b.x0 - a.x1 for a, b, n in apart if a.x1 <= x <= b.x0]
-        if len(here) < 2 or _median(gaps) < 0.5 * lh or \
-                _median(gaps) < lh and _in_line(gaps, 0.05 * lh) >= 0.8 * len(gaps):
+        if len(here) < 2 or _is_space(gaps, space, known, lh):
             continue
         right = [b for b, _ in here]
         over = {id(c): n for n, r in enumerate(rows) for c in r if id(c) not in across and c.x0 < x < c.x1}
@@ -749,6 +751,25 @@ def _reaching_across(rows, spans, across, lh):
         if over and level >= max(2, against) and (best is None or (against, len(over), -level) < best[0]):
             best = (against, len(over), -level), set(over)
     return best[1] if best else set()
+
+
+def _space(rows):
+    """How wide a space between two words is in these entries, or 0 if none shows it. Figures do
+    not count: several in one entry may be columns that were not told apart yet."""
+    found = sorted(b[0] - a[1] for r in rows for c in r for a, b in zip(c.words or (), (c.words or ())[1:])
+                   if b[0] > a[1] and a[2].isalpha() and b[2].isalpha())
+    return found[len(found) // 4] if found else 0
+
+
+def _is_space(gaps, space, known, lh) -> bool:
+    """Are these gaps between neighbours nothing but the space between two words?"""
+    if known and space:
+        return _median(gaps) < 1.5 * space
+    # Nothing to compare with: a space is narrow, and as wide in one row as in the next.
+    if not known:  # the OCR takes words with a space between them in one piece
+        return _median(gaps) < 0.25 * lh
+    return _median(gaps) < 0.5 * lh or \
+        _median(gaps) < lh and _in_line(gaps, 0.05 * lh) >= 0.8 * len(gaps)
 
 
 def _spans(multi, across):

@@ -7,7 +7,7 @@ main thread while the worker was drawing a page.
 import threading
 import time
 
-import fitz
+import pymupdf as fitz
 import pytest
 
 
